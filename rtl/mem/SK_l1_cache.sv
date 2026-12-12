@@ -25,6 +25,7 @@ module SK_l1_cache #(
     input  logic               flush_i,        // 排空脏行
     output logic               flush_busy_o,
     output logic               flush_done_o,   // 一拍脉冲
+    output logic               flush_fault_o,  // 仅随 flush_done_o 有效，无对应 warp
     // 上游 burst 接口（来自 coalescer）
     input  logic               up_valid_i,
     output logic               up_ready_o,
@@ -84,14 +85,15 @@ module SK_l1_cache #(
         assign dn_rready_o      = up_rready_i;
         assign up_done_o        = dn_done_i;
         assign up_fault_o       = dn_fault_i;
-        // 没有缓存也没有脏行：flush 走一拍寄存器，当拍和下拍都给完成脉冲
+        // 旁路没有脏行。每个 flush 请求只应答一次。
         logic flush_done_q;
         always_ff @(posedge clk) begin
             if (!aresetn || clear_i) flush_done_q <= 1'b0;
             else                     flush_done_q <= flush_i;
         end
-        assign flush_busy_o     = flush_i;
-        assign flush_done_o     = flush_i || flush_done_q;
+        assign flush_busy_o     = 1'b0;
+        assign flush_done_o     = flush_done_q;
+        assign flush_fault_o    = 1'b0;
         assign ev_rd_hit_o      = 1'b0;
         assign ev_rd_miss_o     = 1'b0;
         assign ev_wr_hit_o      = 1'b0;
@@ -130,7 +132,6 @@ module SK_l1_cache #(
     logic [3:0] wcnt_q, rcnt_q, fcnt_q;
     logic [IDX_W-1:0] flush_idx_q;
     logic       flush_active_q, flush_done_q;
-    logic       flush_beats_done_q;      // 本行 beat 交完了，等下游事务真正做完
     logic       fault_q;
 
     // --- 数据 RAM：一个读口 + 一个整行写口（走 SK_dp_ram 模板，保证落进 BRAM）---
@@ -194,9 +195,10 @@ module SK_l1_cache #(
                 dirty_q[idx_q] <= we_q;
                 tag_q[idx_q]   <= req_tag_q;
             end
-            if ((state_q == ST_FLUSH_WR) && dn_wbeat_taken_i
-                && (dn_beat == 3'(BEATS - 1))) begin
-                dirty_q[flush_idx_q] <= 1'b0;
+            // 传完 beat 仅表示写入了 master 的缓冲。收到成功 B 才能清脏位。
+            if (dn_done_i && !dn_fault_i) begin
+                if (state_q == ST_FLUSH_WR) dirty_q[flush_idx_q] <= 1'b0;
+                if (state_q == ST_EVICT)    dirty_q[idx_q]       <= 1'b0;
             end
         end
     end
@@ -270,12 +272,21 @@ module SK_l1_cache #(
     assign ev_wb_o      = ((state_q == ST_EVICT_REQ) || (state_q == ST_FLUSH_REQ))
                        && dn_ready_i;
 
-    assign up_done_o  = ((state_q == ST_WRITE_LINE) && we_q)
+    assign up_done_o  = up_fault_o || ((state_q == ST_WRITE_LINE) && we_q)
                      || ((state_q == ST_RESP) && up_rvalid_o && up_rready_i
                          && (rcnt_q[2:0] == len_q));
-    assign up_fault_o = fault_q;
+    assign up_fault_o = fault_q && !flush_done_q;
     assign flush_busy_o = flush_active_q;
     assign flush_done_o = flush_done_q;
+    assign flush_fault_o = flush_done_q && fault_q;
+
+    // 写响应到来前（包括握手当拍）必须还能找到脏行。
+`ifdef VERILATOR
+    always_ff @(posedge clk) begin
+        if (aresetn && state_q == ST_FLUSH_WR) assert (dirty_q[flush_idx_q]);
+        if (aresetn && state_q == ST_EVICT) assert (dirty_q[idx_q]);
+    end
+`endif
 
     // --- 主状态机 ---
     always_ff @(posedge clk) begin
@@ -294,7 +305,6 @@ module SK_l1_cache #(
             flush_idx_q    <= '0;
             flush_active_q <= 1'b0;
             flush_done_q   <= 1'b0;
-            flush_beats_done_q <= 1'b0;
             fault_q        <= 1'b0;
         end else begin
             flush_done_q <= 1'b0;
@@ -338,11 +348,7 @@ module SK_l1_cache #(
                     end
                 end
                 ST_EVICT_REQ: if (dn_ready_i) state_q <= ST_EVICT;
-                ST_EVICT: begin
-                    if (dn_wbeat_taken_i && (dn_beat == 3'(BEATS - 1))) begin
-                        state_q <= ST_FILL_REQ;
-                    end
-                end
+                ST_EVICT: if (dn_done_i) state_q <= ST_FILL_REQ;
                 ST_FILL_REQ: if (dn_ready_i) state_q <= ST_FILL;
                 ST_FILL: begin
                     if (dn_done_i) state_q <= ST_WRITE_LINE;
@@ -350,7 +356,6 @@ module SK_l1_cache #(
                 ST_WRITE_LINE: begin
                     line_q <= merge_data;
                     state_q <= we_q ? ST_IDLE : ST_RESP;
-                    if (we_q) flush_done_q <= 1'b0;
                 end
                 ST_RESP: begin
                     if (up_rvalid_o && up_rready_i) begin
@@ -375,17 +380,8 @@ module SK_l1_cache #(
                 end
                 ST_FLUSH_REQ: if (dn_ready_i) state_q <= ST_FLUSH_WR;
                 ST_FLUSH_WR: begin
-                    // 关键：要等下游事务做完（dn_done_i，写完收到 B），不能只看
-                    // beat 交完——新的 AXI master 会先把整行攒起来再发总线，
-                    // beat 交完时写还在它的缓冲里。早报 done 的话，主机可能在
-                    // 最后一笔写回落到内存之前就读 BO。
-                    if (dn_wbeat_taken_i && (dn_beat == 3'(BEATS - 1))) begin
-                        flush_beats_done_q <= 1'b1;
-                    end
-                    if ((flush_beats_done_q ||
-                         (dn_wbeat_taken_i && (dn_beat == 3'(BEATS - 1)))) && dn_done_i) begin
-                        flush_beats_done_q <= 1'b0;
-                        if (flush_idx_q == IDX_W'(SETS - 1)) begin
+                    if (dn_done_i) begin
+                        if (dn_fault_i || flush_idx_q == IDX_W'(SETS - 1)) begin
                             flush_active_q <= 1'b0;
                             flush_done_q   <= 1'b1;
                             state_q        <= ST_IDLE;

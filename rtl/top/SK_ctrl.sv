@@ -123,8 +123,7 @@ module SK_ctrl #(
     // ---- AXI4-Lite 从机：读握手（AR → R）----
     typedef enum logic {R_IDLE, R_DATA} rstate_e;
     rstate_e           rstate_q;
-    logic [ADDR_W-1:0] raddr_q;
-    logic [31:0]       rdata_q;
+    logic [31:0]       rdata_q, rdata;
 
     assign s_arready = (rstate_q == R_IDLE);
     assign s_rvalid  = (rstate_q == R_DATA);
@@ -134,12 +133,12 @@ module SK_ctrl #(
     always_ff @(posedge clk) begin
         if (!aresetn) begin
             rstate_q <= R_IDLE;
-            raddr_q  <= '0;
+            rdata_q  <= '0;
         end else begin
             unique case (rstate_q)
                 R_IDLE: begin
                     if (s_arvalid) begin
-                        raddr_q  <= s_araddr;
+                        rdata_q  <= rdata;
                         rstate_q <= R_DATA;
                     end
                 end
@@ -200,8 +199,8 @@ module SK_ctrl #(
                 unique case (waddr_q)
                     A_GIE:       gie_q        <= (s_wdata & wmask) | (gie_q & ~wmask);
                     A_IER:       ier_q        <= (s_wdata & wmask) | (ier_q & ~wmask);
-                    A_GRID:      grid_dim_q   <= s_wdata[15:0];
-                    A_BLOCK_DIM: block_dim_q  <= s_wdata[15:0];
+                    A_GRID:      grid_dim_q   <= (s_wdata[15:0] & wmask[15:0]) | (grid_dim_q & ~wmask[15:0]);
+                    A_BLOCK_DIM: block_dim_q  <= (s_wdata[15:0] & wmask[15:0]) | (block_dim_q & ~wmask[15:0]);
                     A_PTR_A:     ptr_q[0]     <= (s_wdata & wmask) | (ptr_q[0] & ~wmask);
                     A_PTR_B:     ptr_q[1]     <= (s_wdata & wmask) | (ptr_q[1] & ~wmask);
                     A_PTR_C:     ptr_q[2]     <= (s_wdata & wmask) | (ptr_q[2] & ~wmask);
@@ -210,23 +209,19 @@ module SK_ctrl #(
                     A_ARG2:      arg_q[2]     <= (s_wdata & wmask) | (arg_q[2] & ~wmask);
                     A_BASE_LO:   base_lo_q    <= (s_wdata & wmask) | (base_lo_q & ~wmask);
                     A_BASE_HI:   base_hi_q    <= (s_wdata & wmask) | (base_hi_q & ~wmask);
-                    A_IMEM_ADDR: imem_addr_q  <= s_wdata[11:0];
+                    A_IMEM_ADDR: imem_addr_q  <= (s_wdata[11:0] & wmask[11:0]) | (imem_addr_q & ~wmask[11:0]);
                     A_IMEM_DATA: imem_wdata_q <= (s_wdata & wmask) | (imem_wdata_q & ~wmask);
-                    A_DBG_ADDR:  dbg_addr_q   <= s_wdata[7:0];
+                    A_DBG_ADDR:  if (s_wstrb[0]) dbg_addr_q <= s_wdata[7:0];
                     A_DBG_SEL:   dbg_sel_q    <= (s_wdata & wmask) | (dbg_sel_q & ~wmask);
                     default: ;
                 endcase
             end
 
             if (launch_now && (lstate_q == L_IDLE)) begin
-                done_q <= 1'b0;
-                if (grid_dim_q == 16'd0) begin
-                    status_q <= SK_STATUS_BAD_LAUNCH;
-                    done_q   <= 1'b1;
-                end else begin
-                    bid_q    <= '0;
-                    lstate_q <= L_LAUNCH;
-                end
+                // 由核统一校验 grid 和 block_dim，非法启动也清掉前一次的 trap。
+                done_q   <= 1'b0;
+                bid_q    <= '0;
+                lstate_q <= L_LAUNCH;
             end
 
             unique case (lstate_q)
@@ -278,28 +273,28 @@ module SK_ctrl #(
         sreg_o[SK_SREG_ARG2]      = arg_q[2];
     end
 
-    // ---- 读回路（rvalid 跟在 ar 一拍之后，读出不改状态）----
+    // ---- 读回路（AR 握手时采样，R 握手前保持快照）----
     always_comb begin
-        rdata_q = '0;
-        unique case (raddr_q)
-            A_CTRL:      rdata_q = {28'd0, (lstate_q == L_IDLE), (lstate_q == L_IDLE), done_q, 1'b0};
-            A_GIE:       rdata_q = gie_q;
-            A_IER:       rdata_q = ier_q;
-            A_ISR:       rdata_q = '0;
-            A_GRID:      rdata_q = {16'd0, grid_dim_q};
-            A_BLOCK_DIM: rdata_q = {16'd0, block_dim_q};
-            A_PTR_A:     rdata_q = ptr_q[0];
-            A_PTR_B:     rdata_q = ptr_q[1];
-            A_PTR_C:     rdata_q = ptr_q[2];
-            A_ARG0:      rdata_q = arg_q[0];
-            A_ARG1:      rdata_q = arg_q[1];
-            A_ARG2:      rdata_q = arg_q[2];
-            A_BASE_LO:   rdata_q = base_lo_q;
-            A_BASE_HI:   rdata_q = base_hi_q;
-            A_STATUS:    rdata_q = {28'd0, status_q};
-            A_SHAPE:     rdata_q = {16'd0, shape_i};
-            A_DBG_DATA:  rdata_q = dbg_data_i;
-            default:     rdata_q = '0;
+        rdata = '0;
+        unique case (s_araddr)
+            A_CTRL:      rdata = {28'd0, (lstate_q == L_IDLE), (lstate_q == L_IDLE), done_q, 1'b0};
+            A_GIE:       rdata = gie_q;
+            A_IER:       rdata = ier_q;
+            A_ISR:       rdata = '0;
+            A_GRID:      rdata = {16'd0, grid_dim_q};
+            A_BLOCK_DIM: rdata = {16'd0, block_dim_q};
+            A_PTR_A:     rdata = ptr_q[0];
+            A_PTR_B:     rdata = ptr_q[1];
+            A_PTR_C:     rdata = ptr_q[2];
+            A_ARG0:      rdata = arg_q[0];
+            A_ARG1:      rdata = arg_q[1];
+            A_ARG2:      rdata = arg_q[2];
+            A_BASE_LO:   rdata = base_lo_q;
+            A_BASE_HI:   rdata = base_hi_q;
+            A_STATUS:    rdata = {28'd0, status_q};
+            A_SHAPE:     rdata = {16'd0, shape_i};
+            A_DBG_DATA:  rdata = dbg_data_i;
+            default:     rdata = '0;
         endcase
     end
 

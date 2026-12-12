@@ -100,7 +100,7 @@ module SK_core #(
     localparam logic [NUM_LANES-1:0] FULL_MASK = '1;   // 没有部分 warp：完整 mask 就是全 lane
     localparam int WARPSZ_SHIFT = (NUM_LANES > 1) ? $clog2(NUM_LANES) : 0;
 
-    typedef enum logic [1:0] {S_IDLE, S_RUN, S_FLUSH, S_DONE} state_e;
+    typedef enum logic [2:0] {S_IDLE, S_RUN, S_FLUSH, S_DRAIN, S_DONE} state_e;
 
     state_e     state_q;
     logic [3:0] status_q;
@@ -123,7 +123,8 @@ module SK_core #(
     logic [WARP_W:0]   active_warps;
 
     assign block_dim    = sreg_i[SK_SREG_BLOCK_DIM];
-    assign launch_bad   = (block_dim == 32'd0) || (block_dim > 32'(NUM_WARPS * NUM_LANES))
+    assign launch_bad   = (sreg_i[SK_SREG_GRID] == 0)
+                       || (block_dim == 32'd0) || (block_dim > 32'(NUM_WARPS * NUM_LANES))
                        || ((block_dim & 32'(NUM_LANES - 1)) != 32'd0);
     assign active_warps = ((block_dim >> WARPSZ_SHIFT) > 32'(NUM_WARPS))
                         ? (WARP_W+1)'(NUM_WARPS) : (WARP_W+1)'(block_dim >> WARPSZ_SHIFT);
@@ -150,7 +151,7 @@ module SK_core #(
         .aresetn       (aresetn),
         .start_i       (start_pulse),
         .active_warps_i(active_warps),
-        .busy_i        (warp_busy),
+        .busy_i        (warp_busy | {NUM_WARPS{state_q != S_RUN}}),
         .wait_i        (warp_wait),
         .arrive_bar_i  (arrive_bar),
         .exit_i        (exit_warp),
@@ -653,15 +654,15 @@ module SK_core #(
     logic        c2l_done, c2l_fault;
     // L1 的下游（接 AXI master）
     logic        l2a_valid, l2a_ready, l2a_we;
-    logic [31:3] l2a_addr;
+    logic [31:0] l2a_addr;
     logic [2:0]  l2a_len;
     logic [63:0] l2a_wdata;
     logic [7:0]  l2a_wstrb;
     logic        l2a_wbeat_taken, l2a_rvalid, l2a_rlast, l2a_rready;
     logic [63:0] l2a_rdata;
     logic        l2a_done, l2a_fault;
-    logic        l1_flush_busy, l1_flush_done;
-    logic        axi_busy;
+    logic        l1_flush_busy, l1_flush_done, l1_flush_fault;
+    logic        axi_busy, coalescer_busy;
     logic        ev_axi_rd_txn, ev_axi_wr_txn, ev_axi_rd_beat, ev_axi_wr_beat;
     logic        ev_l1_rd_hit, ev_l1_rd_miss, ev_l1_wr_hit, ev_l1_wr_miss, ev_l1_wb;
 
@@ -691,6 +692,7 @@ module SK_core #(
         .wb_we_o        (gm_wb_mask),
         .wb_data_o      (gm_wb_data),
         .wb_stall_i     (lsu_wb_stall),
+        .busy_o         (coalescer_busy),
         .done_o         (gm_done),
         .fault_o        (gm_fault)
     );
@@ -702,6 +704,7 @@ module SK_core #(
         .flush_i         (l1_flush),
         .flush_busy_o    (l1_flush_busy),
         .flush_done_o    (l1_flush_done),
+        .flush_fault_o   (l1_flush_fault),
         .up_valid_i      (c2l_valid),
         .up_ready_o      (c2l_ready),
         .up_we_i         (c2l_we),
@@ -719,7 +722,7 @@ module SK_core #(
         .dn_valid_o      (l2a_valid),
         .dn_ready_i      (l2a_ready),
         .dn_we_o         (l2a_we),
-        .dn_addr_o       ({l2a_addr, 3'b000}),
+        .dn_addr_o       (l2a_addr),
         .dn_len_o        (l2a_len),
         .dn_wdata_o      (l2a_wdata),
         .dn_wstrb_o      (l2a_wstrb),
@@ -744,7 +747,7 @@ module SK_core #(
         .req_valid_i     (l2a_valid),
         .req_ready_o     (l2a_ready),
         .req_we_i        (l2a_we),
-        .req_addr_i      (l2a_addr),
+        .req_addr_i      (l2a_addr[31:3]),
         .req_len_i       (l2a_len),
         .wdata_i         (l2a_wdata),
         .wstrb_i         (l2a_wstrb),
@@ -827,7 +830,7 @@ module SK_core #(
                        && (exwb_warp_we_q || (|exwb_we_q));
     assign lsu_wb_stall = commit_wr && (exwb_wid_q == lsu_wb_wid);
     assign lsu_push     = idex_valid_q && !lsu_flush && x_push;
-    assign lsu_flush    = stop_now || start_pulse;
+    assign lsu_flush    = stop_now || (state_q == S_DRAIN) || start_pulse;
 
     generate
         for (genvar warp = 0; warp < NUM_WARPS; warp++) begin : g_events
@@ -850,7 +853,7 @@ module SK_core #(
         .aresetn        (aresetn),
         .start_i        (perf_clear_i),
         // flush 也是这次 block 的一部分（脏行写回），一起计
-        .run_i          ((state_q == S_RUN) || (state_q == S_FLUSH)),
+        .run_i          ((state_q == S_RUN) || (state_q == S_FLUSH) || (state_q == S_DRAIN)),
         .issued_i       (issue_valid),
         .retired_i      (exwb_valid_q),
         .replay_i       (replay),
@@ -888,6 +891,7 @@ module SK_core #(
             warp_busy    <= '0;
             warp_wait    <= '0;
             f1_valid_q   <= 1'b0;
+            f2_valid_q   <= 1'b0;
             ifid_valid_q <= 1'b0;
             idex_valid_q <= 1'b0;
             exwb_valid_q <= 1'b0;
@@ -908,16 +912,17 @@ module SK_core #(
                         // 出错停机后重启都会踩到）。
                         warp_busy <= '0;
                         warp_wait <= '0;
+                        f1_valid_q   <= 1'b0;
+                        f2_valid_q   <= 1'b0;
+                        ifid_valid_q <= 1'b0;
+                        idex_valid_q <= 1'b0;
+                        exwb_valid_q <= 1'b0;
                         if (launch_bad) begin
                             state_q  <= S_DONE;
                             status_q <= SK_STATUS_BAD_LAUNCH;
                         end else begin
                             state_q      <= S_RUN;
                             status_q     <= SK_STATUS_OK;
-                            f1_valid_q   <= 1'b0;
-                            ifid_valid_q <= 1'b0;
-                            idex_valid_q <= 1'b0;
-                            exwb_valid_q <= 1'b0;
                             for (int warp = 0; warp < NUM_WARPS; warp++) begin
                                 pc_q[warp]   <= 16'd0;
                                 m_q[warp]    <= FULL_MASK;
@@ -931,7 +936,7 @@ module SK_core #(
                 S_RUN: begin
                     if (stop_now) begin
                         status_q     <= stop_status;
-                        state_q      <= S_DONE;
+                        state_q      <= S_DRAIN;
                         // trap 是错误路径的契约：记下哪条 warp 停在哪个 PC。访存出错的
                         // 那条指令没提交过，PC 记它的下一条；取指越界停在取不到的地址上
                         // （黄金模型也是这个语义，见 docs/design.md §5.5）。
@@ -947,6 +952,7 @@ module SK_core #(
                             trap_pc_q  <= exwb_npc_q;
                         end
                         f1_valid_q   <= 1'b0;
+                        f2_valid_q   <= 1'b0;
                         ifid_valid_q <= 1'b0;
                         idex_valid_q <= 1'b0;
                         exwb_valid_q <= 1'b0;
@@ -1024,20 +1030,13 @@ module SK_core #(
 
                         // S5 提交：写谓词、写 M（寄存器堆写口在组合逻辑里）
                         if (exwb_valid_q) begin
-                            if (exwb_fault_q != SK_STATUS_OK) begin
-                                status_q <= exwb_fault_q;
-                                state_q  <= S_DONE;
-                            end else begin
-                                for (int lane = 0; lane < NUM_LANES; lane++) begin
-                                    if (exwb_pred_we_q[lane]) begin
-                                        pred_q[exwb_wid_q][lane][exwb_rd_q[2:0]]
-                                            <= exwb_pred_val_q[lane];
-                                    end
-                                end
-                                if (exwb_m_we_q) begin
-                                    m_q[exwb_wid_q] <= exwb_m_q;
+                            for (int lane = 0; lane < NUM_LANES; lane++) begin
+                                if (exwb_pred_we_q[lane]) begin
+                                    pred_q[exwb_wid_q][lane][exwb_rd_q[2:0]]
+                                        <= exwb_pred_val_q[lane];
                                 end
                             end
+                            if (exwb_m_we_q) m_q[exwb_wid_q] <= exwb_m_q;
                         end
 
                         // 所有 warp 都结束：整台核收工
@@ -1070,13 +1069,28 @@ module SK_core #(
                     end
                 end
                 S_FLUSH: begin
-                    if (l1_flush_done) state_q <= S_DONE;
+                    if (l1_flush_done) begin
+                        // 延迟写回没有唯一的故障指令，保留 trap_valid=0。
+                        if (l1_flush_fault) status_q <= SK_STATUS_GMEM_OOB;
+                        state_q <= S_DONE;
+                    end
                 end
+                S_DRAIN: begin
+                    // 保留首错和 trap。合并器负责把已接受的这一组交接完，
+                    // 包括 L1 填充、替换和 AXI 分开的 AW/W/B，禁止跨 launch。
+                    if (!coalescer_busy && !axi_busy) state_q <= S_DONE;
+                end
+                default: state_q <= S_IDLE;
             endcase
         end
     end
 
-    assign l1_flush = (state_q == S_FLUSH);
+    assign l1_flush = (state_q == S_FLUSH) && !l1_flush_busy && !l1_flush_done;
+
+    // 下游按 8 B 编址。用完整地址接住 L1 输出，缩位前在仿真检查对齐。
+    always_ff @(posedge clk) begin
+        if (aresetn && l2a_valid) assert (l2a_addr[2:0] == 3'b000);
+    end
 
     // --- 调试扫描口（仿真用）---
     always_comb begin

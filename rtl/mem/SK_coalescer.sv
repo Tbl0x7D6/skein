@@ -49,6 +49,7 @@ module SK_coalescer #(
     output logic [LANES-1:0][31:0]    wb_data_o,
     input  logic                      wb_stall_i,
     // 到 LSU
+    output logic                      busy_o,      // 包括异常后仍须完成的下游事务
     output logic                      done_o,      // 一拍脉冲
     output logic                      fault_o      // 一拍脉冲
 );
@@ -171,14 +172,17 @@ module SK_coalescer #(
 
     // 要写回且上游写口忙（core commit 和 lsu 处理的 warp 抢同一个 GPR 写口）的时候反压
     // 否则持续告诉下游接收这一个 beat
-    assign dn_rbeat_ready_o = !(wb_stall_i && beat_has_wb);
+    logic active;
+    assign busy_o = (state_q != ST_IDLE);
+    assign active = (state_q == ST_TXN) && req_taken_q;
+    assign dn_rbeat_ready_o = active && !we_q && (flush_i || !(wb_stall_i && beat_has_wb));
 
     always_comb begin
         wb_we_o   = '0;
         wb_data_o = '0;
         for (int lane = 0; lane < LANES; lane++) begin
             if (beat_lanes[lane]) begin
-                wb_we_o[lane]   = dn_rbeat_valid_i && dn_rbeat_ready_o;
+                wb_we_o[lane]   = dn_rbeat_valid_i && dn_rbeat_ready_o && !flush_i;
                 wb_data_o[lane] = addr_q[lane][2] ? dn_rbeat_data_i[63:32]
                                                   : dn_rbeat_data_i[31:0];
             end
@@ -186,22 +190,23 @@ module SK_coalescer #(
     end
 
     // --- 下游请求 ---
-    assign dn_req_valid_o = (state_q == ST_TXN) && !req_taken_q;
+    assign dn_req_valid_o = (state_q == ST_TXN) && !req_taken_q && !flush_i;
     assign dn_req_we_o    = we_q;
     assign dn_req_addr_o  = {line_base_q, first_beat_q};
     assign dn_req_len_o   = LEN_W'(last_beat_q - first_beat_q);
 
-    // 组做完：读看最后一拍握手，写看 B 响应
-    logic group_done, req_done;
-    assign group_done = (state_q == ST_TXN) &&
-                        (we_q ? dn_done_i
-                              : (dn_rbeat_valid_i && dn_rbeat_ready_o && dn_rbeat_last_i));
-    assign req_done   = group_done && ((served_q | group_q) == mask_q) && (mask_q != '0);
-    assign done_o     = req_done;
-    assign fault_o    = dn_fault_i && (state_q == ST_TXN);
+    // L1 命中时 done 和最后的读握手同拍，旁路时 done 晚一拍。
+    // 两条路径都以已接收请求的最终状态为准。
+    logic group_done, last_group;
+    assign group_done = active && dn_done_i;
+    assign last_group = ((served_q | group_q) == mask_q);
+    assign done_o     = group_done && !dn_fault_i && last_group && !flush_i;
+    assign fault_o    = group_done && dn_fault_i && !flush_i;
 
     always_ff @(posedge clk) begin
-        if (!aresetn || flush_i) begin
+        // 停机时取消尚未接受的组。已接受的组必须继续提供写数据或接收读数据，
+        // 即便 AXI 的 AW 和 W 只完成了一个。此时不写回，也不再发下一组。
+        if (!aresetn || (flush_i && !active)) begin
             state_q     <= ST_IDLE;
             we_q        <= 1'b0;
             mask_q      <= '0;
@@ -238,19 +243,13 @@ module SK_coalescer #(
 
                     if (we_q) begin
                         if (dn_wbeat_taken_i) wcnt_q <= wcnt_q + 3'd1;
-                    end else if (dn_rbeat_valid_i && dn_rbeat_ready_o) begin
+                    end else if (dn_rbeat_valid_i && dn_rbeat_ready_o && !dn_rbeat_last_i) begin
                         rcnt_q <= rcnt_q + 3'd1;
                     end
 
-                    if (fault_o) begin
-                        state_q <= ST_IDLE;            // 出错整台核就停了，这里只收尾
-                    end else if (group_done) begin
+                    if (group_done) begin
                         served_q <= served_q | group_q;
-                        if ((served_q | group_q) == mask_q) begin
-                            state_q <= ST_IDLE;        // 这条请求做完了
-                        end else begin
-                            state_q <= ST_ROUND;       // 还有下一组
-                        end
+                        state_q  <= (flush_i || dn_fault_i || last_group) ? ST_IDLE : ST_ROUND;
                     end
                 end
                 default: state_q <= ST_IDLE;

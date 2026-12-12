@@ -181,7 +181,10 @@ module SK_axi_master #(
                         line_q       <= m_axi_rdata_i;
                         resp_fault_q <= (m_axi_rresp_i != 2'b00) || !m_axi_rlast_i;
                         cnt_q        <= '0;
-                        state_q      <= ST_RD_OUT;
+                        // 错误响应没有可消费的 beat。直接返回最终状态，避免旁路
+                        // L1 时先把错误数据写入寄存器，下一拍才看到 fault。
+                        state_q      <= ((m_axi_rresp_i != 2'b00) || !m_axi_rlast_i)
+                                      ? ST_RESP : ST_RD_OUT;
                     end
                 end
                 ST_RD_OUT: begin

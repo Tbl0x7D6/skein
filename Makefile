@@ -8,6 +8,11 @@ VIVADO ?= $(firstword $(wildcard /tools/Xilinx/Vivado/*/bin/vivado) vivado)
 SYN_LANES ?= 4 8 16
 KERNEL := $(basename $(notdir $(SRC)))
 RTL_SRCS := rtl/SK_pkg.sv $(wildcard rtl/lib/*.sv rtl/core/*.sv rtl/mem/*.sv rtl/sched/*.sv rtl/perf/*.sv rtl/top/*.sv)
+RTL_HEADERS := $(wildcard rtl/*.vh)
+MEM_MODES := base coal full
+MEM_DEFS_base := -DSK_COALESCE=0 -DSK_L1=0
+MEM_DEFS_coal := -DSK_COALESCE=1 -DSK_L1=0
+MEM_DEFS_full :=
 TB_SRCS  := tb/tb_top.sv tb/tb_axi_mem.sv tb/tb_axil_host.sv
 RTL_TOP  ?= SK_core
 TB_TOP   ?= tb_top
@@ -17,7 +22,7 @@ CASES    ?= cases
 CASE     ?=
 WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
-.PHONY: help asm sim test lint rtl-lint rtl-sim tb-trace wave synth m5 regress clean
+.PHONY: help asm sim test lint rtl-lint rtl-sim protocol tb-trace wave synth m5 regress clean
 
 help:
 	@echo "make asm [SRC=...]   汇编 kernel 到 $(BUILD)/<kernel>.bin"
@@ -26,6 +31,7 @@ help:
 	@echo "make lint            cargo fmt --check + clippy"
 	@echo "make rtl-lint        verilator --lint-only 查 RTL"
 	@echo "make rtl-sim         编译 Verilator 模型，跑 $(CASES)/ 的用例，与黄金模型对拍"
+	@echo "make protocol        连续启动、AXI 背压和错误注入（base/coal/full）"
 	@echo "make tb-trace        编译带 FST 波形的模型：tb_core_trace --dump-wave <file.fst>"
 	@echo "make wave            跑单个 case 并存波形：make wave CASE=cases/directed/sum.toml"
 	@echo "make synth           按 lane 数扫综合/实现（SYN_LANES=\"4 8 16\"），报告在 $(BUILD)/syn/"
@@ -56,7 +62,7 @@ rtl-lint:
 	verilator --lint-only -Wall --top-module $(TB_TOP) -Irtl -Itb $(RTL_SRCS) $(TB_SRCS)
 	verilator --lint-only -Wall --top-module SK_afu -Irtl $(RTL_SRCS)
 
-$(RTL_TB): $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp | $(BUILD)
+$(RTL_TB): $(RTL_SRCS) $(RTL_HEADERS) $(TB_SRCS) tb/tb_core.cpp Makefile | $(BUILD)
 	verilator --cc --exe --build -j 4 -Wall --top-module $(TB_TOP) -Irtl -Itb \
 	    -Mdir $(BUILD)/obj_core -o tb_core $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp
 
@@ -66,7 +72,7 @@ rtl-sim: $(RTL_TB)
 	    --rtl-tb $(RTL_TB) $(CASES)
 
 # 带波形的模型单独一份；regress 跑的仍然是不带 trace 的轻量版
-$(RTL_TB_TRACE): $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp | $(BUILD)
+$(RTL_TB_TRACE): $(RTL_SRCS) $(RTL_HEADERS) $(TB_SRCS) tb/tb_core.cpp Makefile | $(BUILD)
 	verilator --cc --exe --build -j 4 -Wall --top-module $(TB_TOP) -Irtl -Itb \
 	    --trace-fst --trace-structs \
 	    -Mdir $(BUILD)/obj_core_trace -o tb_core_trace $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp
@@ -108,7 +114,17 @@ m5:
 	        --rtl-tb $(BUILD)/obj_m5_$$mode/tb_m5_$$mode --axi-latency 20 --stats $(CASES)/bench; \
 	done | tee $(BUILD)/m5/report.txt
 
-regress: lint test rtl-lint rtl-sim
+# 直接驱动 SK_top，独立控制 AXI 各通道。给可执行文件传第二个参数可保存 FST。
+$(BUILD)/obj_protocol_%/tb_protocol: $(RTL_SRCS) $(RTL_HEADERS) tb/tb_protocol.cpp tb/tb_protocol_checks.sv Makefile | $(BUILD)
+	verilator --cc --exe --build -j 4 -Wall --top-module SK_top -Irtl $(MEM_DEFS_$*) \
+	    --trace-fst --assert -Mdir $(@D) -o tb_protocol $(RTL_SRCS) tb/tb_protocol_checks.sv tb/tb_protocol.cpp
+
+protocol: $(foreach m,$(MEM_MODES),$(BUILD)/obj_protocol_$(m)/tb_protocol)
+	@rc=0; for mode in $(MEM_MODES); do \
+	    $(BUILD)/obj_protocol_$$mode/tb_protocol $$mode || rc=1; \
+	done; exit $$rc
+
+regress: lint test rtl-lint rtl-sim protocol
 
 clean:
 	rm -rf $(BUILD) obj_dir tools/target
