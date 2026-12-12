@@ -660,10 +660,9 @@ int main(int argc, char** argv) {
 
     // 调试扫描口：选 (warp, lane) + 扫描地址，再读数据
     uint32_t dbg_wid = 0, dbg_lane = 0;
-    uint32_t lane_w = 0;
-    while ((1u << lane_w) < shape.warpsz) lane_w++;
+    const uint32_t s4_valid = 1u << skein::index_width(shape.nwarp);
     auto dbg = [&](uint8_t addr) -> uint32_t {
-        axil_write(REG_DBG_SEL, (dbg_wid << lane_w) | dbg_lane);
+        axil_write(REG_DBG_SEL, skein::dbg_sel(shape.warpsz, dbg_wid, dbg_lane));
         axil_write(REG_DBG_ADDR, addr);
         return axil_read(REG_DBG_DATA);
     };
@@ -680,8 +679,8 @@ int main(int argc, char** argv) {
         // 抽样而不是逐指令（要逐指令看波形用 --dump-wave）
         if (opt.trace && (dbg(DBG_RUN) & 1u)) {
             uint32_t s4 = dbg(DBG_S4_WID);
-            if (s4 & 4u) {                       // bit2 = 这一级真的有指令
-                uint32_t wid  = s4 & 3u;
+            if (s4 & s4_valid) {
+                uint32_t wid  = s4 & (s4_valid - 1u);
                 uint32_t pc   = dbg(DBG_PC_S4);
                 uint32_t insn = dbg(DBG_INSN);
                 uint32_t keep_wid = dbg_wid, keep_lane = dbg_lane;

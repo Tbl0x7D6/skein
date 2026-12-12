@@ -38,6 +38,10 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     rtl_tb: Option<PathBuf>,
 
+    /// 形状不匹配等原因导致部分 case 跳过时也返回失败。
+    #[arg(long, requires = "rtl_tb")]
+    require_all: bool,
+
     /// 临时文件目录：镜像、初态和 RTL 的状态 dump 都放这里
     #[arg(long, value_name = "DIR", default_value = "build/cases")]
     work_dir: PathBuf,
@@ -265,7 +269,7 @@ fn main() -> ExitCode {
         }
     }
     println!("合计：{passed} PASS，{skipped} SKIP，{failed} FAIL");
-    if failed == 0 {
+    if failed == 0 && (!args.require_all || skipped == 0) {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

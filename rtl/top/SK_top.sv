@@ -66,6 +66,9 @@ module SK_top (
     output logic [31:0] smem_rd_data
 );
 
+    localparam int WARP_W = (`SK_NUM_WARPS > 1) ? $clog2(`SK_NUM_WARPS) : 1;
+    localparam int LANE_W = (`SK_NUM_LANES > 1) ? $clog2(`SK_NUM_LANES) : 1;
+
     logic [31:0] sreg [16];
     logic        start_pulse;
     logic        perf_clear;
@@ -74,8 +77,8 @@ module SK_top (
     logic [15:0] imem_words;
     logic [31:0] imem_wdata;
     logic [7:0]  dbg_addr;
-    logic [1:0]  dbg_wid;
-    logic [1:0]  dbg_lane;
+    logic [WARP_W-1:0] dbg_wid;
+    logic [LANE_W-1:0] dbg_lane;
     logic [31:0] dbg_data;
     logic [15:0] shape;
     logic [3:0]  status;

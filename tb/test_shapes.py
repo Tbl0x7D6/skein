@@ -1,0 +1,92 @@
+"""检查扫描口是否覆盖 SHAPE 声明的全部线程。用法见 make shapes。"""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def check(output, shape, tb):
+    lanes, warps = map(int, shape.split("x"))
+    capacity = lanes * warps
+    spec = json.loads(subprocess.check_output([tb, "--print-shape"]))
+    if (spec["warpsz"], spec["nwarp"], spec["max_block_dim"]) != (lanes, warps, capacity):
+        raise ValueError(f"{shape} 报告了错误的 SHAPE {spec}")
+
+    # 所有 warp 都要活跃，避免“读错了一个本来就是 0 的寄存器”碰巧通过。
+    output.mkdir(parents=True, exist_ok=True)
+    header = f"warpsz = {lanes}\nnwarp = {warps}\nblock_dim = {capacity}\n"
+    programs = Path("cases").resolve()
+    (output / "ids.toml").write_text(header + f"""
+program = "{programs}/directed/sreg.s"
+[sreg]
+ARG0 = 42
+PTR_C = 0x3000
+[expect]
+status = "OK"
+barriers = 1
+""")
+    # 末尾有部分未激活的 lane，覆盖谓词、访存和真实的数据回写。
+    (output / "vec.toml").write_text(header + f"""
+program = "{programs}/kernels/vecadd/vecadd.s"
+[sreg]
+PTR_A = 0x1000
+PTR_B = 0x2000
+PTR_C = 0x3000
+ARG0 = 65
+[[init]]
+space = "gmem"
+addr = 0x1000
+gen = "vecadd_a"
+args = {{ n = 65 }}
+[[init]]
+space = "gmem"
+addr = 0x2000
+gen = "vecadd_b"
+args = {{ n = 65 }}
+[[check]]
+space = "gmem"
+addr = 0x3000
+words = 66
+[expect]
+status = "OK"
+""")
+    (output / "last.s").write_text(f"""
+    SREAD r1, S_WID
+    ADDI r1, r1, -{warps - 1}
+    BRNZ r1, ok
+    LDG r2, [r0+1]
+ok: EXIT
+""")
+    (output / "last.toml").write_text(header + """
+program = "last.s"
+[expect]
+status = "UNALIGNED"
+""")
+
+    # 逐寄存器、谓词及内存比对由已有 runner 执行。只传本轮生成的文件。
+    subprocess.run([
+        os.environ.get("CARGO", "cargo"), "run", "--quiet", "--manifest-path",
+        "tools/Cargo.toml", "--bin", "skein-case", "--", "--require-all",
+        "--rtl-tb", tb, "--work-dir", output,
+        output / "ids.toml", output / "vec.toml", output / "last.toml",
+    ], check=True)
+    # 独立验证物理编号，不依赖黄金模型的 TID 实现或同一条位宽公式。
+    state = json.loads((output / "ids/state.json").read_text())
+    for wid in range(warps):
+        for lane in range(lanes):
+            actual = state["warps"][wid]["gpr"][lane][1:6]
+            expected = [wid * lanes + lane, lane, wid, lanes, warps]
+            if actual != expected:
+                raise ValueError(f"{shape} w{wid} lane{lane} 读到 {actual}，应为 {expected}")
+    last = json.loads((output / "last/state.json").read_text())
+    if last["fault"] != {"wid": warps - 1, "pc": 4}:
+        raise ValueError(f"{shape} 末 warp 异常坐标错误 {last['fault']}")
+    print(f"{shape} 全部 {capacity} 个线程编号和末 warp 异常坐标正确", flush=True)
+
+
+if __name__ == "__main__":
+    for arg in sys.argv[2:]:
+        name, binary = arg.split("=", 1)
+        check(Path(sys.argv[1]) / name, name, binary)

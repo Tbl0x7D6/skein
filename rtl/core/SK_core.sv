@@ -1110,9 +1110,9 @@ module SK_core #(
             8'h25:   dbg_data_o = {30'd0, done_o, (state_q == S_RUN)};
             8'h26:   dbg_data_o = {16'd0, idex_pc_q};
             8'h27:   dbg_data_o = {30'd0, warp_state[dbg_wid_i]};
-            8'h28:   dbg_data_o = {29'd0, idex_valid_q, idex_wid_q};
+            8'h28:   dbg_data_o = 32'({idex_valid_q, idex_wid_q});
             8'h29:   dbg_data_o = {31'd0, trap_valid_q};
-            8'h2A:   dbg_data_o = {30'd0, trap_wid_q};
+            8'h2A:   dbg_data_o = 32'(trap_wid_q);
             8'h2B:   dbg_data_o = trap_pc_q;
             8'h2C:   dbg_data_o = {30'd0, l1_flush_busy, (state_q == S_FLUSH)};
             default: dbg_data_o = ((dbg_addr_i >= 8'h30) && (dbg_addr_i <= 8'h52)) ? perf_data

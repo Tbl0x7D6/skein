@@ -143,6 +143,8 @@ class Runner {
         // write_register（"Cannot read or write kernel with shared access"），
         // 所以显式开 exclusive。
         kernel_ = xrt::kernel(device_, uuid_, "SK_afu", xrt::kernel::cu_access_mode::exclusive);
+        shape_ = read(REG_SHAPE);
+        if (!lanes() || !warps()) die("无效的 SHAPE");
         bo_ = xrt::bo(device_, BO_BYTES, kernel_.group_id(ARG_GMEM_BASE));
         map_ = bo_.map<uint32_t*>();
         std::memset(map_, 0, BO_BYTES);
@@ -150,9 +152,12 @@ class Runner {
 
     uint32_t read(uint32_t offset) { return kernel_.read_register(offset); }
     void write(uint32_t offset, uint32_t value) { kernel_.write_register(offset, value); }
+    uint32_t lanes() const { return shape_ & 0xffu; }
+    uint32_t warps() const { return (shape_ >> 8) & 0xffu; }
 
     uint32_t dbg(uint8_t addr, uint32_t wid = 0, uint32_t lane = 0) {
-        write(REG_DBG_SEL, (wid << 2) | lane);   // LANE_W = 2（warpsz = 4）
+        if (wid >= warps() || lane >= lanes()) die("扫描口坐标超出 SHAPE");
+        write(REG_DBG_SEL, skein::dbg_sel(lanes(), wid, lane));
         write(REG_DBG_ADDR, addr);
         return read(REG_DBG_DATA);
     }
@@ -208,6 +213,7 @@ class Runner {
     std::string xclbin_;
     xrt::kernel kernel_{};
     xrt::bo bo_{};
+    uint32_t shape_ = 0;
     uint32_t* map_ = nullptr;
 };
 
@@ -280,10 +286,8 @@ int main(int argc, char** argv) {
     if (!args.smoke) image = load_words(args.image);
     Runner runner(args);
 
-    uint32_t shape = runner.read(REG_SHAPE);
     std::printf("xclbin: %s\n", args.xclbin.c_str());
-    std::printf("SHAPE：%u lane/warp × %u warp（0x%04x）\n", shape & 0xffu,
-                (shape >> 8) & 0xffu, shape);
+    std::printf("SHAPE：%u lane/warp × %u warp\n", runner.lanes(), runner.warps());
 
     if (args.smoke) {
         // 寄存器读写 smoke：GMEM_BASE_HI 是普通的 R/W 寄存器，写回原值就行
@@ -296,9 +300,7 @@ int main(int argc, char** argv) {
         return got == 0xDEADBEEFu ? 0 : 1;
     }
 
-    const auto lanes = shape & 0xffu;
-    const auto warps = (shape >> 8) & 0xffu;
-    if (!lanes || args.block_dim > lanes * warps || args.block_dim % lanes != 0)
+    if (args.block_dim > runner.lanes() * runner.warps() || args.block_dim % runner.lanes() != 0)
         die("--bdim 需要为 lane 数的整数倍，且不超过 SHAPE 的线程容量");
     runner.load_imem(image);
     if (args.workload == "vecadd") return run_vecadd(runner, args);

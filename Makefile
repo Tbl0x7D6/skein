@@ -14,15 +14,17 @@ MEM_DEFS_base := -DSK_COALESCE=0 -DSK_L1=0
 MEM_DEFS_coal := -DSK_COALESCE=1 -DSK_L1=0
 MEM_DEFS_full :=
 TB_SRCS  := tb/tb_top.sv tb/tb_axi_mem.sv tb/tb_axil_host.sv
+TB_DEPS  := $(RTL_SRCS) $(RTL_HEADERS) $(TB_SRCS) tb/tb_core.cpp sw/runtime/skein_abi.h Makefile
 RTL_TOP  ?= SK_core
 TB_TOP   ?= tb_top
 RTL_TB   := $(BUILD)/obj_core/tb_core
 RTL_TB_TRACE := $(BUILD)/obj_core_trace/tb_core_trace
+EXTRA_SHAPES := 4x8 8x4
 CASES    ?= cases
 CASE     ?=
 WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
-.PHONY: help asm sim test lint rtl-lint rtl-sim protocol tb-trace wave synth m5 regress clean
+.PHONY: help asm sim test lint rtl-lint rtl-sim protocol shapes tb-trace wave synth m5 regress clean
 
 help:
 	@echo "make asm [SRC=...]   汇编 kernel 到 $(BUILD)/<kernel>.bin"
@@ -32,11 +34,12 @@ help:
 	@echo "make rtl-lint        verilator --lint-only 查 RTL"
 	@echo "make rtl-sim         编译 Verilator 模型，跑 $(CASES)/ 的用例，与黄金模型对拍"
 	@echo "make protocol        连续启动、AXI 背压和错误注入（base/coal/full）"
+	@echo "make shapes          按 SHAPE 扫描所有线程，逐寄存器对拍 4×4、4×8、8×4"
 	@echo "make tb-trace        编译带 FST 波形的模型：tb_core_trace --dump-wave <file.fst>"
 	@echo "make wave            跑单个 case 并存波形：make wave CASE=cases/directed/sum.toml"
 	@echo "make synth           按 lane 数扫综合/实现（SYN_LANES=\"4 8 16\"），报告在 $(BUILD)/syn/"
 	@echo "make m5              跑 M5 对照（base/coal/full 三种配置），报告在 $(BUILD)/m5/report.txt"
-	@echo "make regress         lint + test + rtl-lint + rtl-sim"
+	@echo "make regress         lint + test + rtl-lint + rtl-sim + protocol + shapes"
 	@echo "make clean           清理构建产物"
 
 $(BUILD):
@@ -62,7 +65,7 @@ rtl-lint:
 	verilator --lint-only -Wall --top-module $(TB_TOP) -Irtl -Itb $(RTL_SRCS) $(TB_SRCS)
 	verilator --lint-only -Wall --top-module SK_afu -Irtl $(RTL_SRCS)
 
-$(RTL_TB): $(RTL_SRCS) $(RTL_HEADERS) $(TB_SRCS) tb/tb_core.cpp sw/runtime/skein_abi.h Makefile | $(BUILD)
+$(RTL_TB): $(TB_DEPS) | $(BUILD)
 	verilator --cc --exe --build -j 4 -Wall --top-module $(TB_TOP) -Irtl -Itb \
 	    -Mdir $(BUILD)/obj_core -o tb_core $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp
 
@@ -72,7 +75,7 @@ rtl-sim: $(RTL_TB)
 	    --rtl-tb $(RTL_TB) $(CASES)
 
 # 带波形的模型单独一份；regress 跑的仍然是不带 trace 的轻量版
-$(RTL_TB_TRACE): $(RTL_SRCS) $(RTL_HEADERS) $(TB_SRCS) tb/tb_core.cpp sw/runtime/skein_abi.h Makefile | $(BUILD)
+$(RTL_TB_TRACE): $(TB_DEPS) | $(BUILD)
 	verilator --cc --exe --build -j 4 -Wall --top-module $(TB_TOP) -Irtl -Itb \
 	    --trace-fst --trace-structs \
 	    -Mdir $(BUILD)/obj_core_trace -o tb_core_trace $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp
@@ -124,7 +127,16 @@ protocol: $(foreach m,$(MEM_MODES),$(BUILD)/obj_protocol_$(m)/tb_protocol)
 	    $(BUILD)/obj_protocol_$$mode/tb_protocol $$mode || rc=1; \
 	done; exit $$rc
 
-regress: lint test rtl-lint rtl-sim protocol
+$(BUILD)/obj_%/tb_core: $(TB_DEPS) | $(BUILD)
+	verilator --cc --exe --build -j 4 -Wall --top-module $(TB_TOP) -Irtl -Itb \
+	    -DSK_NUM_LANES=$(word 1,$(subst x, ,$*)) -DSK_NUM_WARPS=$(word 2,$(subst x, ,$*)) \
+	    -Mdir $(@D) -o tb_core $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp
+
+shapes: $(RTL_TB) $(foreach s,$(EXTRA_SHAPES),$(BUILD)/obj_$(s)/tb_core)
+	CARGO=$(CARGO) python3 tb/test_shapes.py $(BUILD)/shapes 4x4=$(RTL_TB) \
+	    $(foreach s,$(EXTRA_SHAPES),$(s)=$(BUILD)/obj_$(s)/tb_core)
+
+regress: lint test rtl-lint rtl-sim protocol shapes
 
 clean:
 	rm -rf $(BUILD) obj_dir tools/target
