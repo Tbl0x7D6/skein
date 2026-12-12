@@ -24,7 +24,7 @@ CASES    ?= cases
 CASE     ?=
 WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
-.PHONY: help asm sim test lint rtl-lint rtl-sim protocol shapes build-check tb-trace wave synth m5 m5-prepare regress clean
+.PHONY: help asm sim test lint rtl-lint rtl-sim regfile protocol shapes build-check tb-trace wave synth m5 m5-prepare regress clean
 
 help:
 	@echo "make asm [SRC=...]   汇编 kernel 到 $(BUILD)/<kernel>.bin"
@@ -33,6 +33,7 @@ help:
 	@echo "make lint            cargo fmt --check + clippy"
 	@echo "make rtl-lint        verilator --lint-only 查 RTL"
 	@echo "make rtl-sim         编译 Verilator 模型，跑 $(CASES)/ 的用例，与黄金模型对拍"
+	@echo "make regfile         寄存器堆四读口、清零和随机掩码写检查"
 	@echo "make protocol        连续启动、AXI 背压和错误注入（base/coal/full）"
 	@echo "make shapes          按 SHAPE 扫描所有线程，逐寄存器对拍 4×4、4×8、8×4"
 	@echo "make tb-trace        编译带 FST 波形的模型：tb_core_trace --dump-wave <file.fst>"
@@ -40,7 +41,7 @@ help:
 	@echo "make synth           按 lane 数扫综合/实现（SYN_LANES=\"4 8 16\"），报告在 $(BUILD)/syn/"
 	@echo "make m5              跑 M5 对照（base/coal/full 三种配置），报告在 $(BUILD)/m5/report.txt"
 	@echo "make build-check     检查构建依赖、失败退出码和打包脚本，无需 Vivado"
-	@echo "make regress         lint + test + rtl-lint + rtl-sim + protocol + shapes + build-check"
+	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + protocol + shapes + build-check"
 	@echo "make clean           清理构建产物"
 
 $(BUILD):
@@ -90,6 +91,13 @@ synth:
 	    $(VIVADO) -mode batch -nojournal -nolog -source syn/synth_core.tcl \
 	        -tclargs $$lanes $(BUILD)/syn/lanes$$lanes || exit 1; \
 	done
+
+$(BUILD)/obj_regfile/tb_regfile: rtl/core/SK_regfile.sv tb/tb_regfile.sv Makefile | $(BUILD)
+	verilator --binary --timing --assert -j 4 -Wall --top-module tb_regfile \
+	    -Mdir $(@D) -o tb_regfile $(filter %.sv,$^)
+
+regfile: $(BUILD)/obj_regfile/tb_regfile
+	$< +verilator+rand+reset+2 +verilator+seed+42
 
 # 手动跑一个 case 并 dump 波形：make wave CASE=cases/directed/sum.toml [WAVE=build/sum.fst]
 wave: $(RTL_TB_TRACE)
@@ -143,7 +151,7 @@ shapes: $(RTL_TB) $(foreach s,$(EXTRA_SHAPES),$(BUILD)/obj_$(s)/tb_core)
 build-check:
 	bash tb/test_build.sh
 
-regress: lint test rtl-lint rtl-sim protocol shapes build-check
+regress: lint test rtl-lint rtl-sim regfile protocol shapes build-check
 
 clean:
 	rm -rf $(BUILD) obj_dir tools/target

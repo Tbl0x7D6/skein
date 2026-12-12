@@ -2,14 +2,10 @@
 //! 组合读、每 warp 一个写口（per-lane 写使能）。
 //!
 //! `r0` 恒为 0（写 r0 被丢弃）。第三个读口给 `FMA` 的 `rd`（既读又写）和 `STG`/`STS`
-//! 的源寄存器（它的编号也在 rd 字段），第四个是仿真用的扫描口。不要用 BRAM：见
-//! docs/design.md §12.5。
+//! 的源寄存器（它的编号也在 rd 字段），第四个是独立的调试扫描口。见 docs/design.md §12.5。
 //!
-//! 一个写口要同时服务三件事，`SK_core` 负责按 warp 选源，并在流水线提交和 LSU 回写
-//! 撞上同一个 warp 时让 LSU 等一拍（见 docs/practice.md §1.9）：
-//!   - 流水线提交（一个 warp，per-lane 写使能）；
-//!   - `LDG`/`LDS` 的数据回写（一个 warp 的一个 lane）；
-//!   - 块开始的清零（所有 warp 的所有 lane）。
+//! `SK_core` 按 warp 选择流水线提交或 LSU 回写。两者撞上同一个 warp 时让 LSU 等一拍。
+//! block 开始的清零优先于所有写入。
 
 module SK_regfile #(
     parameter int WARPS   = 4,
@@ -42,33 +38,35 @@ module SK_regfile #(
     output logic [WIDTH-1:0]                       rdata_dbg_o
 );
 
-    logic [WIDTH-1:0] regs_q [WARPS][LANES][NUM_GPR];
+    logic [WARPS-1:0][LANES-1:0][WIDTH-1:0] a, b, c, dbg;
 
-    always_comb begin
-        for (int lane = 0; lane < LANES; lane++) begin
-            rdata_a_o[lane] = (raddr_a_i == '0) ? '0 : regs_q[rd_wid_i][lane][raddr_a_i];
-            rdata_b_o[lane] = (raddr_b_i == '0) ? '0 : regs_q[rd_wid_i][lane][raddr_b_i];
-            rdata_c_o[lane] = (raddr_c_i == '0) ? '0 : regs_q[rd_wid_i][lane][raddr_c_i];
-        end
-        rdata_dbg_o = (raddr_dbg_i == '0)
-                    ? '0
-                    : regs_q[rd_wid_dbg_i][rd_lane_dbg_i][raddr_dbg_i];
-    end
+    // 每个线程一个独立写入的 bank。综合器可复制同一份数据，提供四个组合读口。
+    for (genvar warp = 0; warp < WARPS; warp++) begin : g_warp
+        for (genvar lane = 0; lane < LANES; lane++) begin : g_lane
+            (* ram_style = "distributed" *) logic [WIDTH-1:0] words [0:NUM_GPR-1];
+            logic [NUM_GPR-1:1] written_q;
+            wire [NUM_GPR-1:0] valid = {written_q, 1'b0};  // r0 的有效位接地
+            wire write_en = we_i[warp] && wlane_i[warp][lane] && (waddr_i[warp] != '0);
 
-    generate
-        for (genvar warp = 0; warp < WARPS; warp++) begin : g_warp
-            for (genvar lane = 0; lane < LANES; lane++) begin : g_lane
-                always_ff @(posedge clk) begin
-                    if (clear_i) begin
-                        for (int i = 0; i < NUM_GPR; i++) begin
-                            regs_q[warp][lane][i] <= '0;
-                        end
-                    end else if (we_i[warp] && wlane_i[warp][lane] && (waddr_i[warp] != '0)) begin
-                        regs_q[warp][lane][waddr_i[warp]] <= wdata_i[warp][lane];
-                    end
+            // 同拍清空所有有效位。旧数据保留在 RAM 中，直到本 lane 写入该字才可见。
+            always_ff @(posedge clk) begin
+                if (clear_i) begin
+                    written_q <= '0;
+                end else if (write_en) begin
+                    words[waddr_i[warp]] <= wdata_i[warp][lane];
+                    written_q[waddr_i[warp]] <= 1'b1;
                 end
             end
+
+            assign a[warp][lane]   = valid[raddr_a_i]   ? words[raddr_a_i]   : '0;
+            assign b[warp][lane]   = valid[raddr_b_i]   ? words[raddr_b_i]   : '0;
+            assign c[warp][lane]   = valid[raddr_c_i]   ? words[raddr_c_i]   : '0;
+            assign dbg[warp][lane] = valid[raddr_dbg_i] ? words[raddr_dbg_i] : '0;
         end
-    endgenerate
+    end
+    assign rdata_a_o   = a[rd_wid_i];
+    assign rdata_b_o   = b[rd_wid_i];
+    assign rdata_c_o   = c[rd_wid_i];
+    assign rdata_dbg_o = dbg[rd_wid_dbg_i][rd_lane_dbg_i];
 
 endmodule

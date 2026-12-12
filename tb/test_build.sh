@@ -18,6 +18,7 @@ for model in obj_core/tb_core obj_core_trace/tb_core_trace obj_protocol_coal/tb_
     make -q "build/$model"
     make -n -W rtl/SK_config.vh "build/$model" | grep 'verilator --cc' >/dev/null
 done
+make -n build/obj_regfile/tb_regfile | grep 'verilator --binary.*--assert' >/dev/null
 
 # 使构建和用例分别失败，另一条命令总是成功，防止管道或下一组覆盖返回值。
 printf '#!/bin/sh\nexit "${BUILD_RC:-0}"\n' > bin/verilator

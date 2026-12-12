@@ -145,6 +145,25 @@ fn gmem(machine: &Machine, addr: u32, words: usize) -> Vec<u32> {
 }
 
 #[test]
+fn masked_fma_starts_each_block_with_clean_registers() {
+    let (_, machine) = run_case("directed/regfile");
+    assert_eq!(machine.status, Status::Ok);
+    let words = gmem(&machine, 256, 32);
+    for bid in 0..2 {
+        for tid in 0..16 {
+            let old = if tid % 2 == bid { tid + 17 } else { 0 };
+            let result = old + (tid + 5) * 3;
+            // 一份来自 r31，一份经过 STS / LDS 读回。
+            assert_eq!(
+                words[bid * 16 + tid],
+                (2 * result) as u32,
+                "block {bid} tid {tid}"
+            );
+        }
+    }
+}
+
+#[test]
 fn vecadd_matches_reference() {
     // 输入（a/b 的初态、指针、n）都来自 cases/vecadd.toml，这里只加语义断言
     let (case, machine) = run_case("kernels/vecadd/warp4");

@@ -1,0 +1,14 @@
+program = "regfile.s"
+warpsz = 4
+nwarp = 4
+block_dim = 16
+grid = 2
+
+[[check]]
+space = "gmem"
+addr = 256
+words = 32
+
+[expect]
+status = "OK"
+barriers = 2
