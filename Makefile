@@ -24,7 +24,7 @@ CASES    ?= cases
 CASE     ?=
 WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
-.PHONY: help asm sim test lint rtl-lint rtl-sim protocol shapes tb-trace wave synth m5 regress clean
+.PHONY: help asm sim test lint rtl-lint rtl-sim protocol shapes build-check tb-trace wave synth m5 m5-prepare regress clean
 
 help:
 	@echo "make asm [SRC=...]   汇编 kernel 到 $(BUILD)/<kernel>.bin"
@@ -39,13 +39,14 @@ help:
 	@echo "make wave            跑单个 case 并存波形：make wave CASE=cases/directed/sum.toml"
 	@echo "make synth           按 lane 数扫综合/实现（SYN_LANES=\"4 8 16\"），报告在 $(BUILD)/syn/"
 	@echo "make m5              跑 M5 对照（base/coal/full 三种配置），报告在 $(BUILD)/m5/report.txt"
-	@echo "make regress         lint + test + rtl-lint + rtl-sim + protocol + shapes"
+	@echo "make build-check     检查构建依赖、失败退出码和打包脚本，无需 Vivado"
+	@echo "make regress         lint + test + rtl-lint + rtl-sim + protocol + shapes + build-check"
 	@echo "make clean           清理构建产物"
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
-asm:
+asm: | $(BUILD)
 	$(CARGO) run --quiet --manifest-path tools/Cargo.toml --bin skein-asm -- \
 	    $(SRC) -o $(BUILD)/$(KERNEL).bin
 
@@ -72,7 +73,7 @@ $(RTL_TB): $(TB_DEPS) | $(BUILD)
 # case 驱动的双仿真器对拍：golden 在 skein-case 里跑，RTL 由它调 $(RTL_TB)
 rtl-sim: $(RTL_TB)
 	$(CARGO) run --quiet --manifest-path tools/Cargo.toml --bin skein-case -- \
-	    --rtl-tb $(RTL_TB) $(CASES)
+	    --rtl-tb $(RTL_TB) --work-dir $(BUILD)/cases $(CASES)
 
 # 带波形的模型单独一份；regress 跑的仍然是不带 trace 的轻量版
 $(RTL_TB_TRACE): $(TB_DEPS) | $(BUILD)
@@ -94,28 +95,31 @@ synth:
 wave: $(RTL_TB_TRACE)
 	@test -n "$(CASE)" || { echo "用法：make wave CASE=<cases/.../x.toml> [WAVE=<file.fst>]"; exit 1; }
 	$(CARGO) run --quiet --manifest-path tools/Cargo.toml --bin skein-case -- \
-	    --rtl-tb $(RTL_TB_TRACE) --wave $(WAVE) $(CASE)
+	    --rtl-tb $(RTL_TB_TRACE) --work-dir $(BUILD)/wave --wave $(WAVE) $(CASE)
 
 # M5：coalescer / L1 的对照表。三种配置各编一个模型，跑 cases/bench/，AXI 延迟按 20 拍算：
 #   base = 不合并不缓存（每 lane 一笔事务）
 #   coal = 只开 coalescer，L1 关
 #   full = 默认配置（coalescer + 16 KB L1 写回）
-m5:
+m5-prepare:
 	@mkdir -p $(BUILD)/m5
-	@for mode in base coal full; do \
-	    case $$mode in \
-	        base) defs="-DSK_COALESCE=0 -DSK_L1=0" ;; \
-	        coal) defs="-DSK_COALESCE=1 -DSK_L1=0" ;; \
-	        full) defs="" ;; \
-	    esac; \
-	    echo "=== $$mode"; \
-	    verilator --cc --exe --build -j 4 -Wall --top-module $(TB_TOP) -Irtl -Itb $$defs \
-	        -Mdir $(BUILD)/obj_m5_$$mode -o tb_m5_$$mode \
+	@: > $(BUILD)/m5/report.txt
+
+# 每种配置单独检查构建和 case 的退出码。全部成功后才汇总，失败时保留分组日志。
+m5-%: m5-prepare $(TB_DEPS)
+	@verilator --cc --exe --build -j 4 -Wall --top-module $(TB_TOP) -Irtl -Itb $(MEM_DEFS_$*) \
+	        -Mdir $(BUILD)/obj_m5_$* -o tb_m5_$* \
 	        $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp \
-	        > $(BUILD)/m5/$$mode.build.log 2>&1 || { cat $(BUILD)/m5/$$mode.build.log; exit 1; }; \
-	    $(CARGO) run --quiet --manifest-path tools/Cargo.toml --bin skein-case -- \
-	        --rtl-tb $(BUILD)/obj_m5_$$mode/tb_m5_$$mode --axi-latency 20 --stats $(CASES)/bench; \
-	done | tee $(BUILD)/m5/report.txt
+	        > $(BUILD)/m5/$*.build.log 2>&1 || { cat $(BUILD)/m5/$*.build.log; exit 1; }
+	@echo "=== $*" > $(BUILD)/m5/$*.log
+	@$(CARGO) run --quiet --manifest-path tools/Cargo.toml --bin skein-case -- \
+	        --rtl-tb $(BUILD)/obj_m5_$*/tb_m5_$* --work-dir $(BUILD)/m5/$* \
+	        --require-all --axi-latency 20 --stats $(CASES)/bench \
+	        >> $(BUILD)/m5/$*.log 2>&1 || { cat $(BUILD)/m5/$*.log; exit 1; }
+	@cat $(BUILD)/m5/$*.log
+
+m5: $(addprefix m5-,$(MEM_MODES))
+	@cat $(foreach m,$(MEM_MODES),$(BUILD)/m5/$(m).log) > $(BUILD)/m5/report.txt
 
 # 直接驱动 SK_top，独立控制 AXI 各通道。给可执行文件传第二个参数可保存 FST。
 $(BUILD)/obj_protocol_%/tb_protocol: $(RTL_SRCS) $(RTL_HEADERS) tb/tb_protocol.cpp tb/tb_protocol_checks.sv Makefile | $(BUILD)
@@ -136,7 +140,10 @@ shapes: $(RTL_TB) $(foreach s,$(EXTRA_SHAPES),$(BUILD)/obj_$(s)/tb_core)
 	CARGO=$(CARGO) python3 tb/test_shapes.py $(BUILD)/shapes 4x4=$(RTL_TB) \
 	    $(foreach s,$(EXTRA_SHAPES),$(s)=$(BUILD)/obj_$(s)/tb_core)
 
-regress: lint test rtl-lint rtl-sim protocol shapes
+build-check:
+	bash tb/test_build.sh
+
+regress: lint test rtl-lint rtl-sim protocol shapes build-check
 
 clean:
 	rm -rf $(BUILD) obj_dir tools/target

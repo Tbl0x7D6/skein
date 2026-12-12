@@ -244,6 +244,7 @@ module SK_lsu #(
     assign wb_wid_o  = sel;
     assign wb_addr_o = rd_q[sel];
 
+    logic req_done;  // 本拍完成，下一拍返回 IDLE
     assign busy_o = valid_q;
     assign done_o = req_done ? (WARPS'(1) << sel) : '0;
 
@@ -251,9 +252,6 @@ module SK_lsu #(
     assign fault_code_o = check_code_q;
     assign fault_wid_o  = sel_q;
     assign fault_pc_o   = pc_q[sel_q];
-
-    // 这一拍就能完成，下一拍 IDLE
-    logic req_done;
 
     // 对应时序逻辑部分会出现 svc_q <= ST_IDLE 的地方
     always_comb begin

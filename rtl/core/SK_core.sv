@@ -1095,9 +1095,11 @@ module SK_core #(
     assign l1_flush = (state_q == S_FLUSH) && !l1_flush_busy && !l1_flush_done;
 
     // 下游按 8 B 编址。用完整地址接住 L1 输出，缩位前在仿真检查对齐。
+`ifndef SYNTHESIS
     always_ff @(posedge clk) begin
         if (aresetn && l2a_valid) assert (l2a_addr[2:0] == 3'b000);
     end
+`endif
 
     // --- 调试扫描口（仿真用）---
     always_comb begin
