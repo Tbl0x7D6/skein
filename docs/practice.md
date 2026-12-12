@@ -61,16 +61,16 @@ end
 
 ### 1.6 存储与 DSP
 
-- **寄存器堆不用 BRAM**：每 lane 32×32b、3 读 1 写（`FMA` 的 `rd` 既读又写），
-  用分布式 RAM（LUTRAM）或 FF 阵列。写使能是**每 lane 一个**（普通指令由 `M & @p`
-  门控，多周期 load 只写当前 lane），所以 `SK_regfile` 的端口是 LANES 份的数组，
-  不是一条共享写口。
-  综合时确认推断成 `RAM32M`/`RAM64X1D` 一类分布式 RAM；不要让它意外落成 BRAM，
-  也不要落成纯 LUT 大 mux 导致面积膨胀。多读口的小阵列 Vivado 经常直接给 FF + mux
-  （4 lane 的核是 4172 个 FF），这可以接受；lanes 翻倍时看 LUT/FF 的增量。
-- **BRAM 的使用者**：IMEM、shared memory、以后的 cache。IMEM 和 shared 都是
-  同步读 + 同步写。4096×32 这种形状 Vivado 会优先给 URAM（IMEM 现在是 1 个
-  URAM288），看报告时别只盯 `RAMB36`。
+- **寄存器堆**　[SK_regfile](../rtl/core/SK_regfile.sv) 的每个线程使用一块
+  32 字 × 32 位 LUTRAM。块开始只清 `written_q`，保留单地址同步写和四路组合读。
+  如果给数据数组加全量复位，综合器可能把它展开成 FF 和选择器。改动后先跑
+  `make regfile`，再用 `make impl` 查 `build/impl/5.000ns/4x4/` 下的报告。
+  `route_hier.rpt` 的 `u_regfile` 行单列寄存器堆，`ram.rpt` 列出各份数据副本。
+  全核的 LUTRAM 还包含 L1 标签。`operands.rpt` 看送到操作数寄存器的数据路径，
+  `regfile_read.rpt` 只看其中经过分布式 RAM 输出的路径。`regfile_write.rpt` 查写入，
+  留意终点是数据、地址、写使能还是有效位寄存器。全核最慢路径另查 `route_timing.rpt`。
+- **硬存储块**　U250 上 shared memory 和 L1 数据阵列使用 BRAM，4096 × 32 位
+  的 IMEM 推断为一个 URAM288。检查存储资源时同时看 `RAMB36` 和 `URAM`。
 - **多 bank shared**（`SK_smem`）：bank 数 = lane 数，一个 bank 一个写口 + 一个同步
   读口，读地址就是本轮那条 lane 的地址。测试台的主机口（装初态 / 读快照）**借道**
   bank 的端口，只在核空闲时用；给主机读的地址和 lane 的地址要显式二选一，别让主机
@@ -92,20 +92,35 @@ always_ff @(posedge clk) begin
 end
 ```
 
-- 想让它变成 BRAM：读地址也必须寄存（`do_reg=1` 风格）。
-- 想让它变成分布式 RAM：小容量、异步读。
-- 始终检查综合报告：`report_utilization` 里的 `RAMB36/RAMB18` 是否真的被推断出来。
-  只用 LUT 实现的"内存"会吃掉几千 LUT，这是最常见的面积灾难。
-- 乘法写成 `a * b` 并加寄存器打拍，让 Vivado 映射到 DSP48。一个 DSP48E2 可以做
-  27×18 乘法或两个 INT8 乘加，做张量单元时要利用这一点。
+此模板在时钟沿采样读地址并更新读数据。再加一级寄存器会改变读延迟，需同步调整
+请求的有效位和返回数据对应的 warp。实际映射查 `ram.rpt`。同一个
+[同步读模板](../rtl/lib/SK_dp_ram.sv)用于 L1 数据阵列时推断为 BRAM，用于 IMEM 时为 URAM。
+小容量、多组合读口的寄存器堆则单独推断成 LUTRAM。
+
+乘法写成 `a * b` 后检查 DSP 的映射和上下游寄存器。R2 每个 lane 占 3 个 DSP。
+在时序报告中，操作数寄存器可能已被吸收到 DSP 内，路径终点会显示成 DSP 的输入脚。
 
 ### 1.7 面积与时序意识
 
-- 写代码时就想"这条路径要穿过几个模块"：跨模块的组合逻辑是 P&R 的头号敌人。
-- 宽总线（> 128 bit）要打拍，并尽量走同一个区域。
-- 优先级链越长，时序越差；超过 4–5 级的优先级改用仲裁器。
-- 每完成一个阶段跑一次综合，把 LUT/FF/BRAM/DSP 记下来。面积会悄悄膨胀，
-  三个月后突然发现放不下就来不及了。
+先查最慢路径两端的寄存器，再读 `Data Path Delay` 里的逻辑和布线延迟。逻辑占比高时
+检查串行优先级判断、运算和选择能否并行。布线占比高时查看高扇出信号、数据副本和
+拥塞区域。加流水级前先确定哪些控制信号和数据需要一起延迟，之后复测周期数和时序。
+
+还要看有多少终点在同一组逻辑上超时。执行 `make impl IMPL_SHAPES=8x4` 后，
+在 `build/impl/5.000ns/8x4/` 下启动 `vivado -mode tcl`。以下命令按每个终点取一条
+最差建立路径，统计全部违例终点和寄存器堆 RAM 写使能终点。将第一个数与
+`route_timing.rpt` 的 `Setup Failing Endpoints` 核对，避免路径数上限截断统计。
+
+```tcl
+open_checkpoint route.dcp
+set bad [get_timing_paths -delay_type max -nworst 1 -max_paths 50000 -slack_lesser_than 0]
+set ends [get_property ENDPOINT_PIN $bad]
+puts [llength $ends]
+puts [llength [lsearch -all -glob $ends */u_regfile/*/WE]]
+```
+
+[R2 的 8×4 结果](plan.md#r2-验收记录)分别为 3,061 和 2,272。这个计数以物理引脚为单位，
+同一条写使能网络可能连接许多 RAM 引脚。
 
 ### 1.8 mask 单元的实现注意
 
@@ -125,9 +140,8 @@ end
   指令在流水里，所以不需要清年轻指令（`x_npc` 直接写回这条 warp 的 PC）。
 - `BAR` 的完整 mask 由硬件在运行时检查：`M` 不等于完整 mask 就报 `BAR_INCOMPLETE`。
   v0.1 的汇编器不做静态检查（见 [plan.md](plan.md) 的 P0）。
-- 调试试错靠一个只读扫描口：地址选 GPR / `M` / 谓词，`dbg_lane_i` 选 lane，数据是
-  读出来的值，testbench 用它和黄金模型逐寄存器对拍；上板前换成 AXI-Lite 读出口或者
-  去掉。没有这个口，mask 序列出错时只能靠猜。
+- 调试时用只读扫描口选择 GPR、`M` 或谓词。`dbg_wid_i` 和 `dbg_lane_i` 选择线程。
+  测试台和板上的主机都通过 `SK_ctrl` 的 AXI-Lite 接口读这个口。
 
 ### 1.9 多 warp 流水线的实现注意
 
@@ -146,8 +160,10 @@ end
   4 warp 的 matmul 用例 IPC 从 0.72 掉到 0.65。
 - scoreboard 的位在"请求最后一条 lane 做完"那一拍清，同一拍译码的指令还会看到旧值、
   再重发一次，这样数据一定已经进了寄存器堆；提前一拍清就会出现偶发的"读到旧值"。
-- `LDG` 的回写和流水线提交抢同一个寄存器堆写口：按 warp 判冲突（`lsu_wb_stall`），让
-  LSU 等一拍，而不是给寄存器堆加第二个写口（FF 阵列的第二写口是每个 bit 一组 mux）。
+- `LDG`、`LDS` 和流水线提交共用每个 warp 的写口。不同 warp 可以同拍写，
+  同一 warp 冲突时优先提交，LSU 保留数据再试。`lsu_wb_stall` 在 LSU 空闲时也可能
+  为 1。检查 `LDS` 是否真的被挡住，还要看 `u_lsu.svc_q == ST_SMEM_WAIT`，
+  下一拍核对 `lsu_wb_mask`、目标寄存器及数据，见[波形示例](plan.md#r2-寄存器堆)。
 - 多周期访存（shared 的分轮、global 的合并/L1）里，"原地等"的状态必须把所有 fed
   给存储器的地址保持住：只要那些地址是"从当前状态组合算出来"的，等一拍就会变成别的
   地址，读口已经把正确的数据冲掉了（P5 在 shared 的 bank 读口上踩过）。要么在等待

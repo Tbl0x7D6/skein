@@ -7,7 +7,8 @@ Skein 是一个从零手写的小型 SIMT 处理器（GPGPU），目标是把 FP
 汇编器和一个黄金模型。ISA 编码已经冻结（[design.md](docs/design.md) §5）；汇编器、
 黄金模型和测试在 `tools/`（Rust），核在 `rtl/`（默认 4 lane × 4 warp、5 级流水、
 非阻塞访存），两者用同一份程序逐寄存器对拍。P6 曾在 U250 上以 150 MHz 跑通。
-R1 的连续启动、协议和扩展形状验证见[验收记录](docs/plan.md#r1-验收记录)。
+R1 加入了[连续启动、协议和扩展形状验证](docs/plan.md#r1-验收记录)。
+R2 改用 [LUTRAM 寄存器堆](docs/plan.md#r2-寄存器堆)，保留三个组合读口和独立调试读口。
 
 ## 快速上手
 
@@ -20,12 +21,14 @@ make asm SRC=cases/kernels/vecadd/vecadd.s                       # 汇编成 bui
 make sim SRC=cases/kernels/vecadd/vecadd.s ARGS="--trace"        # 在黄金模型里跑
 make sim SRC=cases/kernels/vecadd/vecadd.s ARGS="--help"         # 两个工具的完整选项（clap 生成）
 make rtl-sim                                                    # 把 cases/ 逐个送进 RTL 和黄金模型对拍
+make regfile                                                    # 寄存器堆独立检查，包含清零、掩码写和四路组合读
 make protocol                                                   # 连续启动、AXI 背压、读写注错
 make shapes                                                     # 检查 4×4、4×8、8×4 的线程编号及寄存器
 make build-check                                                # 用工具替身验证构建失败和重复打包
 make tb-trace                                                   # 编译带 FST 波形的模型（手动跑 tb_core_trace）
 make wave CASE=cases/directed/sum.toml                          # 跑单个 case，波形 dump 到 build/sum.fst
 make synth SYN_LANES=4                                           # Vivado 独立综合到 opt_design
+make impl                                                       # Vivado 独立布局布线 SK_afu，默认 4×4、5 ns
 make m5                                                          # M5 对照：base / coal / full 三种内存配置
 make -j4 regress                                                # Rust、RTL lint、对拍、协议、形状和构建检查
 ```
@@ -41,7 +44,7 @@ sudo sw/runtime/skein_run --xclbin <xclbin> --image <vecadd.bin> --workload veca
 ```
 
 `make rtl-sim` 每行是 `case 名 + cycles + IPC`（`--stats` 还能看发射 / 提交 / 重发 /
-没发射 / LSU 占用 / LDS / AXI / L1 的分解），默认 48 个 case 都按
+没发射 / LSU 占用 / LDS / AXI / L1 的分解），默认 49 个 case 都按
 板上的主机流程跑（AXI-Lite 写 IMEM 和参数 → start → 轮询 done → 扫描口读状态）。
 想单独看某个 case：
 
@@ -87,8 +90,8 @@ cases/     用例：程序 + launch 形状 + 初态 + 比对窗口，golden 和 
 tb/        Verilator testbench：tb_top = AXI-Lite 主机 + SK_top（控制 + 核）+
            tb_axi_mem（AXI 从机 + 内存模型），tb_core.cpp 喂输入、跑、dump 状态；
            --print-shape 报核的形状，skein-case 用它决定哪些 case 能跑
-syn/       综合脚本：synth_core.tcl 按 lane 数扫面积/时序；u250/ 是 P6 的 v++ 打包
-           脚本（package_xo.tcl + build_xo.sh + build_xclbin.sh + kernel.xml/link.cfg）
+syn/       synth_core.tcl 按 lane 数综合 SK_core，impl_afu.tcl 对 SK_afu 独立布局布线，
+           u250/ 提供 Vivado 打包和 Vitis 链接脚本
 sw/        主机程序：runtime/skein_run.cpp 是 XRT 上板驱动（写寄存器跑 vecadd/sgemm 并
            和主机侧参考值比对），tests/ 放上板用例
 ```
