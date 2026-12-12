@@ -46,38 +46,30 @@ RTL 宏集中在 [SK_config.vh](../rtl/SK_config.vh)：
 
 ## 3. 结构
 
-```
-                 ┌──────────────────────── SK_top ─────────────────────────┐
-   host ──AXI-Lite──► SK_ctrl (args, start/done/status, IMEM 装载口)         │
-                 │                                                         │
-                 │  ┌──────────────── SK_core ─────────────────┐           │
-                 │  │  SK_scheduler（warp 轮询调度）             │           │
-                 │  │        │                                  │           │
-                 │  │  SK_fetch ──► SK_imem（BRAM）              │           │
-                 │  │        │                                  │           │
-                 │  │  SK_decode（统一分支在这里解析）            │           │
-                 │  │        │                                  │           │
-                 │  │  SK_regfile（LUTRAM，每 lane 32×32b）      │           │
-                 │  │        │                                  │           │
-                 │  │  SK_execute: ALU │ LSU                    │           │
-                 │  │        │                                  │           │
-                 │  │  SK_mask（执行 mask M + mask 指令）         │           │
-                 │  │        │                                  │           │
-                 │  │  SK_scoreboard（LDG 目标寄存器）           │           │
-                 │  │        │                                  │           │
-                 │  │  SK_commit（写回，受 M 和谓词约束）         │           │
-                 │  └──────┬─────────────────┬──────────────────┘           │
-                 │         │                 │                              │
-                 │  SK_smem（多 bank BRAM）  SK_coalescer ─► SK_l1_cache ─►   │
-                 │                           SK_axi_master ──AXI4──► DDR4    │
-                 └─────────────────────────────────────────────────────────┘
+`SK_afu` 是 Vitis 的顶层，仿真和上板共用里面的 `SK_top`。`SK_ctrl` 负责主机协议和
+block 启动，`SK_core` 负责执行。图中实线箭头表示请求方向，返回路径单独标出。
+
+```text
+主机 ── AXI-Lite ──► SK_ctrl ── 装载 / 参数 / start ──► SK_core
+                     ▲                                  │
+                     └── done / STATUS / 扫描数据 ───────┘
+
+SK_core
+  SK_scheduler ─► SK_imem ─► SK_decode + SK_scoreboard ─► SK_regfile 读口
+       ▲                        │                              │
+       └──── 等待 / 重发 ────────┘                              ▼
+                           提交 ◄── ALU / mask / 分支 / 地址计算
+                            │                         │
+                            ▼                         ▼
+                       SK_regfile 写口 ◄── 回写 ─── SK_lsu ─► SK_smem
+                                                      │
+                                                      ▼
+DDR4 ◄── AXI4 ── SK_axi_master ◄── SK_l1_cache ◄── SK_coalescer
 ```
 
-P3 落地的部分：`SK_imem`、`SK_decode`、`SK_regfile`、`SK_alu`、`SK_mask`、`SK_lsu`
-加一个 5 级 `SK_core`（4 条 warp × N lane，见 §7），调度/scoreboard/屏障在
-`rtl/sched/`，计数器在 `rtl/perf/`。P5 补齐了内存层次：`SK_smem`、`SK_coalescer`、
-`SK_l1_cache`、`SK_axi_master`（见 §8）。图里剩下的只有 P6 的上板壳
-（`SK_top`/`SK_ctrl`），清单见 [plan.md](plan.md)。
+每条 warp 有自己的 PC、执行掩码、谓词和寄存器。核共享一条发射流水和一个 LSU。
+算术提交和访存返回可以写不同 warp，争用同一个 warp 的写口时由 LSU 等待。
+[流水线](#7-流水线)解释何时能发下一条指令，[存储层次](#8-存储层次)解释一次请求如何完成。
 
 ## 4. 执行模型
 
@@ -96,8 +88,9 @@ P3 落地的部分：`SK_imem`、`SK_decode`、`SK_regfile`、`SK_alu`、`SK_mas
   进入循环时的 mask；`break/continue` 用 mask 更新表达。这些都由汇编器生成。
 - **mask 与谓词分工**：`M` 表示"哪些 lane 当前可执行"，由 mask 指令维护，硬件用它
   门控写回和访存；谓词表示"这条 lane 这个条件是否成立"，用于 `@p` 和 mask 计算。
-- **block / CTA**：一次启动跑一个 block，block 之间**串行**执行——前一个 block
-  全部 `EXIT` 后，硬件把 PC、寄存器、谓词、mask 复位，再从入口跑下一个 block。
+- **block / CTA**　一次主机启动包含 `GRID_DIM` 个 block，核按 `BID` **串行**执行。
+  前一个 block 全部 `EXIT` 并完成脏行写回后，硬件重置 PC、寄存器、谓词和 mask，
+  再从入口跑下一个 block。任一 block 出错即结束本次启动。
   `BLOCK_DIM`（主机写的 `blockDim.x`）决定 block 有多少线程：`1 ≤ BLOCK_DIM ≤
   NWARP × WARPSZ` 且必须是 `WARPSZ` 的整数倍（不允许部分 warp），非法值在 start 时报
   `BAD_LAUNCH`。block 数由主机的 `GRID_DIM` 决定，`S_BID` 是当前 block 索引（只读），
@@ -106,7 +99,7 @@ P3 落地的部分：`SK_imem`、`SK_decode`、`SK_regfile`、`SK_alu`、`SK_mas
 - **warp 的生成与结束**：硬件有 `NWARP` 条 warp、每条 `WARPSZ` 个 lane；一次启动只激活
   前 `BLOCK_DIM / WARPSZ` 条（每条都是满 warp），其余直接 done。每条 warp 从入口
   `0x0000` 开始执行；`EXIT` 是 warp 级指令，执行到就结束整条 warp；所有活跃 warp
-  结束后硬件置 done。`WARPSZ` 是硬件常量，`LANEID` 是 lane 在 warp 内的序号，
+  结束后进入写回阶段。`WARPSZ` 是硬件常量，`LANEID` 是 lane 在 warp 内的序号，
   `TID = WID × WARPSZ + LANEID`——这三个由核按 lane 算，不是主机写的参数。
 - **汇编器的职责**：只做翻译——一行一条指令，认标签，编码成 32 位字。掩码序列
   （`MSAVE`/`MREST`/`MAND.P`/`MCLR.P`）是普通指令，由 kernel 手写；写法模板见 §6，
@@ -116,7 +109,7 @@ P3 落地的部分：`SK_imem`、`SK_decode`、`SK_regfile`、`SK_alu`、`SK_mas
 
 ### 5.1 设计原则
 
-- 32 位定长指令，6 位主操作码，PC 每步 +4。定长让取指、分支偏移和译码都很简单。
+- 32 位定长指令，6 位主操作码，顺序执行时 PC 每步增加 1 个指令字。
 - 不兼容任何现成 ISA，也不考虑高级编译器：kernel 用手写汇编写，分歧用 mask 序列
   表达；汇编器只负责编码。
 - 指令可以带谓词门控 `@p` / `@!p`（取反）：谓词为假的 lane 不写回、不访存。取反位只
@@ -142,7 +135,7 @@ P3 落地的部分：`SK_imem`、`SK_decode`、`SK_regfile`、`SK_alu`、`SK_mas
 
 ### 5.3 编码格式
 
-P0 冻结。位序从低位写起，立即数和分支/跳转偏移都以**指令字**为单位：
+P0 冻结。位序从低位写起。PC 和分支偏移以**指令字**计，访存偏移以**字节**计。
 
 | 格式 | 位分配 | 用途 |
 |---|---|---|
@@ -159,9 +152,11 @@ P0 冻结。位序从低位写起，立即数和分支/跳转偏移都以**指�
 - `@!p` 只对带 `pinv` 的格式有效：R（ALU/`CMP`/mask）和 SR（`SREAD`）。RI 格式的
   bit29 属于 `imm`，只有 `@p`；`@!p` 要改用相反的比较条件（`GE`↔`LT`、`NE`↔`EQ`、
   `GEU`↔`LTU`）。汇编器遇到硬件不支持的门控直接报错，不静默降级。
-- R/SR/SYS 的 bit31:30 保留，必须写 0。
-- 跳转目标 = `PC + 4 + off × 4`，即相对下一条指令；`BR` 范围 ±2²⁰ 条指令，
-  `JMP` 范围 ±2²⁵ 条。分支的操作数必须全 lane 相同，由汇编器保证。
+- R/SR/SYS 的 bit31:30 必须写 0。违反此规则或在 R/RI/SR 中使用保留谓词号会报
+  `BAD_INSN`，即使没有活跃 lane 也先检查编码。BR/J 的对应位属于偏移。
+- 跳转目标为 `PC + 1 + off`。`BR` 和 `JMP` 的偏移分别由 21 位、26 位符号扩展。
+  实际跳转时，先用完整目标检查已装载长度，再写入 16 位 PC。分支条件取 lane 0，
+  程序应保证各 lane 的条件一致。
 - mask 指令的 `.P` 形式把谓词号放在 `rb` 字段（0..7）。
 - `SEL` 的 `pred` 字段是**操作数**（按哪个谓词选值），不是 `@p` 门控；`SEL`
   本身仍受 `M` 门控。
@@ -289,21 +284,29 @@ warp 协作（R 格式；`SHFL` 是 per-lane 写回，`VOTE` 是 warp 级写回�
 |---|---|---|---|
 | shared memory | `LDS/STS` | 16 位字节地址（默认 32 KB，上限 64 KB） | 片上 BRAM，多 bank |
 | global memory | `LDG/STG` | 32 位字节地址 | AXI4 → U250 DDR4 |
-| 指令存储 | 取指 | 16 位 PC，入口 `0x0000` | 独立 IMEM（BRAM），主机预装载 |
+| 指令存储 | 取指 | 16 位字地址 PC，入口 `0x0000` | 独立同步 IMEM，主机预装载 |
 | kernel 参数 | `SREAD` | — | AXI-Lite 控制寄存器映射到特殊寄存器 |
 
-shared 和 global 不统一编址：指令本身决定访问哪个空间。访存必须自然对齐；
-非对齐、越界和访问错误码都写进 `STATUS`，然后报错并结束 kernel。
+shared 和 global 由指令区分。每个 lane 的有效地址由 32 位无符号基址加 12 位
+有符号偏移得到。RTL 保留第 33 位，模型用有符号宽整数。先检查 4 字节对齐，
+再检查整个字是否落在空间内。`0 - 4` 和 `0xffff_fffc + 4` 均越界。
 
 一条访存指令在开始服务前先对**所有** active lane 做检查（对齐 + 地址范围，取 lane 号
 最小的出错 lane），检查不过就一个字节都不动——和黄金模型"先检查、出错指令零副作用"
 一致。global 的越界由核里的范围检查报错（AXI 从机返回 `DECERR` 只是 P6 的兜底），
 否则一行 64 B 的填充会跨过容量上界，把"没越界的一条 lane 访问"误判成错误。
 
-**出错之后的架构状态不是契约**——错误路径只保证 `STATUS` 和核里的 trap 寄存器
-（停在哪条 warp 的哪个 PC，取指越界时停在取不到的地址，调试扫描口能读），`r0`/GPR/
-谓词/`M`/内存里剩下什么是实现行为；黄金模型这边是整条指令零副作用，RTL 这边是
-"遇错即停"，两者不要求逐字节一致。
+**异常记录**　主机等到 `done` 后读取 `STATUS` 和扫描口。指令错误的 `trap_valid=1`，
+`trap_wid` 指明 warp，`trap_pc` 是以下 32 位字地址。
+
+| 出错位置 | `trap_pc` |
+|---|---|
+| 取指或实际跳转越界 | 访问失败的目标，负目标按 32 位补码表示。第 0 字执行 `JMP -2` 时为 `0xffff_ffff` |
+| 非法指令、屏障不完整、访存指令出错 | 出错指令的字地址加 1，包含由 LSU 延后上报的错误 |
+| 启动参数非法、block 结束写回失败 | `trap_valid=0`，忽略 warp 和 PC |
+
+错误路径不保证 GPR、谓词、掩码和内存的最终内容。已被总线接受的写事务仍可能生效，
+程序不能依赖异常回滚。R1 保证旧响应不会在下一次启动中产生写回。
 
 `STATUS` 取值（P0 冻结，非 0 表示 kernel 已经报错结束）：
 
@@ -313,10 +316,10 @@ shared 和 global 不统一编址：指令本身决定访问哪个空间。访�
 | 1 | `BAD_INSN` | 保留编码、非法 `func`、非法特殊寄存器 |
 | 2 | `UNALIGNED` | 访存地址不是 4 字节对齐 |
 | 3 | `SMEM_OOB` | shared 地址越界 |
-| 4 | `GMEM_OOB` | global 地址越界 |
+| 4 | `GMEM_OOB` | global 地址越界或 AXI 访问失败，含替换和结束写回 |
 | 5 | `BAR_INCOMPLETE` | `BAR` 时 `M` 不是完整 mask |
-| 6 | `PC_OOB` | 取指超出 IMEM |
-| 7 | `BAD_LAUNCH` | 启动参数非法：`BLOCK_DIM` 为 0、超过 `SK_NUM_LANES × SK_NUM_WARPS`，或不是 `SK_NUM_LANES` 的整数倍 |
+| 6 | `PC_OOB` | 取指或跳转目标超出已装载镜像 |
+| 7 | `BAD_LAUNCH` | `GRID_DIM=0`，或 `BLOCK_DIM` 为 0、超容量、非整 warp |
 
 ### 5.6 Kernel 调用约定
 
@@ -339,8 +342,22 @@ shared 和 global 不统一编址：指令本身决定访问哪个空间。访�
 | `0x48` | `SHAPE` | 只读 `{NWARP[15:8], NUM_LANES[7:0]}`（先读它再决定 launch 形状，和仿真一条路） |
 | `0x4C/0x50/0x54` | `DBG_ADDR/SEL/DATA` | 调试扫描口：`SEL = {wid, lane}` 选 warp/lane，`ADDR` 就是 §13 那套扫描地址（GPR、M、谓词、PC、性能计数器） |
 
-启动顺序：主机写 IMEM 镜像 → 写参数（`GRID_DIM`/`BLOCK_DIM`/`PTR_*`/`ARG*`/`GMEM_BASE`）
-→ 写 `CTRL.start` → 轮询 `CTRL.done`（或直接读 `STATUS`）。入口固定 `0x0000`。
+**装载**　IMEM 容量为 16 KiB，即 4,096 字。汇编展开后按实际字数检查，主机在
+首次写入前拒绝超容量镜像。`IMEM_ADDR` 是字下标。空闲时提交第 0 字开启新镜像，
+有效长度变为 1。随后按序追加，也可以改写已经装载的非零下标。仅写地址或数据不会
+改变长度。越界、跳过未写区或运行时提交 `IMEM_WE=1` 返回 AXI-Lite `SLVERR`，
+原内容和长度不变。复用同一镜像时可直接再次启动。
+
+**控制口**　所有写按 `WSTRB` 选择字节。发出启动或 IMEM 提交命令需要使能最低字节，
+`WSTRB=0` 没有副作用。在 AR 握手时锁存读响应，直至 R 握手，期间核的状态变化不会改变读值。
+
+**扫描口**　设 `L=max(1,ceil(log2(NUM_LANES)))`、`W=max(1,ceil(log2(NWARP)))`。
+主机从 `SHAPE` 计算这两个宽度，写 `DBG_SEL=(wid << L) | lane`。扫描地址 `0x28`
+的低 W 位为执行级 warp 编号，bit W 为有效位。`0x29/0x2A/0x2B` 依次读
+`trap_valid/trap_wid/trap_pc`，`0x2C` 的 bit 0/1 分别为核处于写回阶段、L1 正在写回。
+
+**启动**　主机写 IMEM 镜像 → 写参数（`GRID_DIM`/`BLOCK_DIM`/`PTR_*`/`ARG*`/`GMEM_BASE`）
+→ 写 `CTRL.start` → 轮询 `CTRL.done` → 读 `STATUS`。主机在完成前保持参数和 BO 不变。入口固定 `0x0000`。
 一次 launch 里 `GRID_DIM` 个 block 串行执行，性能计数器在 launch 的第一拍清零、
 之后一直累加（多 block 不会把计数器清掉）。
 
@@ -511,7 +528,7 @@ break 的 lane 已经不在 `r25` 里，直到 `L_done` 的 `MREST r24` 才回�
 | 级 | 职责 | 流水寄存器 |
 |---|---|---|
 | S1 Schedule | `SK_scheduler` 轮询挑一条能发的 warp，把它的 PC 写进取指请求 | `f1_pc` / `f1_wid` |
-| S2 Fetch | IMEM（BRAM）一拍后出指令，和它的 PC 一起落到 IF/ID | `ifid_*` |
+| S2 Fetch | IMEM 同步读，指令和延迟后的 PC、warp 编号一起落到 IF/ID | `f2_*` / `ifid_*` |
 | S3 Decode | 译码、组合读寄存器堆、读该 warp 的 `M`/谓词快照；scoreboard 查冒险，有冲突就重发 | `idex_*` |
 | S4 Execute | ALU / 访存地址 / 分支判定 / mask / `SHFL` / `VOTE`；访存请求在这里进 `SK_lsu` | `exwb_*` |
 | S5 Commit | 写寄存器堆、谓词、`M`；改 warp 状态（`BAR` / `EXIT`） | — |
@@ -522,7 +539,7 @@ break 的 lane 已经不在 `r25` 里，直到 `L_done` 的 `MREST r24` 才回�
 只有 0.2 上下，靠多 warp 轮流填（4 条 warp 时上限 0.8）。这是刻意的取舍：用最小面积
 换多 warp 藏延迟，前递 + 多条在飞留给以后真需要单 warp 吞吐的时候。
 
-取指是两级寄存器（`f1` 出地址、`f2` 对齐 PC）：BRAM 有一拍读延迟，PC 和指令必须一起
+取指是两级寄存器（`f1` 出地址、`f2` 对齐 PC）。IMEM 有一拍读延迟，PC 和指令必须一起
 进 IF/ID，否则译码拿到的是"下一条的 PC + 上一条的指令"。
 
 **所有会卡住的情况都在 S3 查、查到就重发**（`replay`：这条指令丢成空泡、warp 的 PC
@@ -545,12 +562,18 @@ L1/AXI，见 §8）。谁读还在等的寄存器就重发，`EXIT`/`BAR`
 之前必须排空。scoreboard 的位在"这条请求做完"的那一拍清掉，同一拍译码
 的指令还会看到旧值，所以数据一定已经进了寄存器堆，不会差一拍（见 practice.md §1.9）。
 
-出错（访存出错 / 取指越界 / `BAD_INSN` / `BAR` 不完整）就停整台核；`STATUS` 和 trap
-寄存器（停在哪条 warp 的哪个 PC）是契约，其余架构状态不作为保证（§5.5）。
+**结束与重启**　一次 block 结束有两条路径。
 
-**重启**：`S_DONE` 也接受 `start`（P6 起），核会把 PC/`M`/谓词/寄存器堆清掉从入口重跑
-——这样主机可以在同一个 xclbin 上连着启动，`SK_ctrl` 的 `GRID_DIM` 个 block 就是靠
-这条路径串行跑的（每个 block 一次 `start`，性能计数器只在 launch 第一拍清）。
+- 正常执行 `S_RUN → S_FLUSH → S_DONE`。全部 warp 退出、LSU 排空后，
+  核向 L1 发一次结束写回，收到完成信号后才向控制器报告结果。写回也可能失败。
+- 指令出错时执行 `S_RUN → S_DRAIN → S_DONE`。锁存首错和 trap，停发并清掉
+  `f1/f2/ifid/idex/exwb` 有效位。LSU 撤销未接受的请求。合并器向下交付已经接受的
+  写数据，接收并丢弃旧的读结果，等合并器和 AXI 主口都空闲才结束。排空中的错误
+  不覆盖首错。总线若一直不响应，核也不会假报完成。
+
+`S_IDLE` 和 `S_DONE` 都可以接受 `start`。非法启动直接报告 `BAD_LAUNCH`。
+新 block 清 PC、掩码、谓词、寄存器堆和调度状态，使缓存失效。
+`SK_ctrl` 只在全部 block 成功或某个 block 失败后向主机报告 `done`。
 
 历史：P1/P2 是 2 级（BRAM 取指 + 一个执行级，同拍写回），单 warp × `SK_NUM_LANES`
 个 lane；2 级在 200 MHz 下收不收敛（§12.6），拆流水线是 P3 的第一件事。lane 数取 8
@@ -560,9 +583,9 @@ L1/AXI，见 §8）。谁读还在等的寄存器就重发，`EXIT`/`BAR`
 
 | 存储 | 实现 | 说明 |
 |---|---|---|
-| 通用寄存器堆 | 每 lane 32×32b LUTRAM（3 读 1 写） | 不用 BRAM；`FMA` 的 `rd` 既读又写，所以是 3 读 |
+| 通用寄存器堆 | 每线程 32×32b，FF + 组合选择器 | 3 个操作数读口，另有扫描读口。每 warp 一个写口，按 lane 使能 |
 | mask 单元 | `M`（N 位 FF）+ mask 指令 | 保存的 mask 值占 GPR；`M` 是唯一的硬件 mask 状态 |
-| IMEM | BRAM，16 KB | 主机通过 AXI-Lite 装载，取指只从这里 |
+| IMEM | 16 KiB 同步 RAM，U250 的 R1 综合推断为 1 个 URAM | 主机通过 AXI-Lite 装载，取指只从这里 |
 | shared memory | 核内 BRAM，`SK_NUM_LANES` 个 bank，默认 32 KB | `LDS/STS`；一轮里同 bank 的 lane 复用读口，冲突分轮 replay |
 | L1 | 16 KB、直接映射、行 64 B、写回 + 写分配 | 只服务 global；`LDG/STG` 命中约 2 拍 |
 | global memory | AXI4 master（512-bit、单 outstanding、一次一整行）→ DDR4 | coalescer 按 64 B 行合并、L1 整行填充/逐出，每笔事务正好 64 B |
@@ -584,10 +607,12 @@ L1/AXI，见 §8）。谁读还在等的寄存器就重发，`EXIT`/`BAR`
   写把 beat 按行内偏移摆进 512-bit 数据 + `WSTRB`，读把整行读回来再切片给上游；
   地址 = `GMEM_BASE` + 32 位偏移（ISA 寄存器只有 32 位，上板时 BO 可能超过 4 GB）。
   因为上游请求都落在同一行内，每笔 AXI 事务正好 64 B（len=0、size=6）。
-  `RRESP/BRESP` 非 OKAY 映射成 `GMEM_OOB`。整台核跑完（所有 warp `EXIT`、LSU
-  排空）后先把 L1 的脏行 flush 回内存，**等最后一笔写的事务做完**再拉 `done`——
-  这样主机和 case 的内存窗口看到的是最终值。出错停机不 flush（错误路径的内存状态
-  本来就不是契约）。
+  `RRESP/BRESP` 非 OKAY 映射成 `GMEM_OOB`。错误读响应不向上游提供有效数据。
+  旁路时读数据可能早于 `done`，合并器必须等到本组请求的最终状态才释放请求。
+- **结束写回**　每个 block 结束时扫描一次脏位。AW 和 W 独立握手，
+  只有 B 成功才能清除本行的脏位。替换写回失败时不再填充新行，错误归到触发替换的指令。
+  结束写回失败时停止扫描，报告错误。指令异常只排空已接受的请求，下一次启动使旧行失效，
+  避免对新的 `GMEM_BASE` 重试旧写入。
 
 对齐 + 越界在进访存之前一次查完（§5.5），所以 L1/AXI 看到的地址总是合法的；
 填充跨过容量上界的部分由 testbench 的内存模型补 64 B 填充区，不算错误。
@@ -812,22 +837,23 @@ Vitis RTL kernel + XRT 是 Xilinx 官方支持的上板路线，平台、shell �
 
 ### 12.11 内存层次实测（M5）
 
-`make m5` 用三种配置跑 `cases/bench/`，AXI 延迟固定 20 拍（模拟 DDR4 的往返），
-原始报告在 `build/m5/report.txt`。20 拍是**假设值**（DDR4 往返的量级，见 §11），
-由 tb 的 `--axi-rd-latency/--axi-wr-latency` 真正生效；上板后要用实测值替换。配置：
+下表为 R1 的 `make m5` 复测，报告在 `build/m5/report.txt`。
+`cases/bench/` 两个程序都使用 4×4、16 线程，AXI 读写各加 20 拍固定等待。
+这是对照实验的假设值。`cycles` 包含主机轮询，IPC 分母取核内 `perf.cycles`。
+现有 `axi_stall` 实际统计 AXI 忙周期，不能单独用它估计背压时间。
 
 - `base`：`SK_COALESCE=0`、`SK_L1=0`——每条 lane 一笔事务，P4 的行为；
 - `coal`：只开 coalescer，L1 关；
 - `full`：默认配置（coalescer + 16 KB 写回 L1）。
 
-| 用例 | 配置 | cycles | IPC | AXI rd/wr 事务 | 总线字节 | AXI 等待拍 |
+| 用例 | 配置 | cycles | IPC | AXI rd/wr 事务 | 总线字节 | AXI 忙周期 |
 |---|---|---|---|---|---|---|
-| vecadd_stream (n=1024) | base | 80485 | 0.052 | 2048 / 1024 | 196608 | 74752 |
-| vecadd_stream (n=1024) | coal | 22117 | 0.188 | 512 / 256 | 49152 | 19456 |
+| vecadd_stream (n=1024) | base | 82537 | 0.050 | 2048 / 1024 | 196608 | 74752 |
+| vecadd_stream (n=1024) | coal | 22633 | 0.184 | 512 / 256 | 49152 | 19456 |
 | vecadd_stream (n=1024) | full | 15209 | 0.274 | 192 / 64 | 16384 | 8000 |
-| sgemm64 | base | 1236969 | 0.563 | 8192 / 4096 | 786432 | 299008 |
-| sgemm64 | coal | 1085417 | 0.642 | 2048 / 4096 | 393216 | 153600 |
-| sgemm64 | full | 997621 | 0.698 | 768 / 256 | 65536 | 32000 |
+| sgemm64 | base | 1245157 | 0.559 | 8192 / 4096 | 786432 | 299008 |
+| sgemm64 | coal | 1087461 | 0.641 | 2048 / 4096 | 393216 | 153600 |
+| sgemm64 | full | 997617 | 0.698 | 768 / 256 | 65536 | 32000 |
 
 读法：
 
@@ -839,11 +865,10 @@ Vitis RTL kernel + XRT 是 Xilinx 官方支持的上板路线，平台、shell �
 - **L1**：把 sgemm 的写从 4096 笔降到 256 笔（每行填一次、逐出时整行写回），总事务
   数再降 6 倍；vecadd 的工作集只有 12 KB，命中率没那么高（每条 line 第一次还是
   miss），但事务数仍是 base 的 1/12、总线字节 12 倍差距。
-- **结论**：合并器是"每字节成本"的改善，L1 是"延迟 + 重复访问"的改善。full 相比
-  base：vecadd 周期 80485 → 15209（5.3×）、总线字节 196608 → 16384（12×）；sgemm
-  1236969 → 997621（1.24×）、总线字节 786432 → 65536（也是 12×）。sgemm 的 LSU
-  忙 60 万拍（占六成）成了新瓶颈——所以再往上要走 §11 里"多请求槽 / 多 outstanding /
-  写回 L1 不写分配"的方向（写分配现在只占字节的一小部分，收益主要在前两者）。
+- **取舍**　与 base 相比，full 使两个程序的总线字节都减至 1/12，
+  向量加加速约 5.43 倍，矩阵乘加速约 1.25 倍。矩阵乘还要在片上完成大量 `LDS` 和整数乘加，
+  减少总线流量对这部分没有直接帮助。与 `9174663` 相比，R1 旁路读会多等一拍完成信号，
+  base、coal 周期增加，换来读错始终可见。full 的向量加周期不变。
 
 复现：`make m5`（三种配置各编一份 Verilator 模型，几秒钟）。
 
@@ -863,11 +888,11 @@ U250 板卡（shell 4.1 + XRT 2.21.75），用的 bitstream 是
 
 读法：
 
-- 板上 cycles 比 §12.11 的仿真值高（vecadd 20474 vs 15209、sgemm 1016740 vs 997621）：
-  150 MHz 时钟 + 真实 DDR4 往返延迟（仿真里固定 20 拍，真机远大于此），而核是
-  "阻塞式单请求"结构，延迟直接变成周期。正确性不受影响。
-- sgemm 的 IPC ≈ 0.685（696616 / 1016740），和仿真 full 配置的 0.698 基本一致，
-  说明仿真里"瓶颈在 LSU/DRAM 延迟"的结论可信。
+- P6 板测对应旧程序。按同一核内计时范围，`9174663` 仿真为向量加 15,199 拍、
+  矩阵乘 997,613 拍。板上周期更高，固定等待模型未包含真实平台上全部的访存开销。
+  这些板测数据不能替代 R1 或后续版本的新板测。
+- sgemm 的 IPC ≈ 0.685（696616 / 1016740），与当时仿真 full 配置的 0.698 接近。
+  还需要区分发射空拍、共享内存冲突和全局访存等待，才能确定哪一部分值得优先优化。
 - 上板前必须让卡跑在 **xdma shell** 上（flash 里装的是 base 平台），步骤见
   practice.md §2.6；shell 是**易失**的，重载驱动/重启后会回到 base，要重装一次。
 
@@ -899,7 +924,7 @@ U250 板卡（shell 4.1 + XRT 2.21.75），用的 bitstream 是
   更细的"在等 load 数据 / 等访存槽 / 指令还没走完"不做了：同一拍几条 warp 各有各的
   原因，硬摊到其中一条头上（早先按轮询指针取第一条）会随指针漂移，读数不可信。
   要再看细的，就按 warp 分别计数。
-- 没有 `STALL_FETCH`：IMEM 是单口 BRAM、发射级一拍一条，不存在取指排队。分支也只改
+- 没有 `STALL_FETCH`。IMEM 有一个同步取指读口，发射级一拍一条，不存在取指排队。分支也只改
   自己 warp 的 PC，不占整条流水，所以没有 `STALL_BRANCH`。
 - 单 outstanding 的 AXI master 不需要 `LDG_INFLIGHT_MAX`（恒为 1），等真加了
   outstanding 再补。

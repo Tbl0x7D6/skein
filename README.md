@@ -5,10 +5,14 @@ Skein 是一个从零手写的小型 SIMT 处理器（GPGPU），目标是把 FP
 
 指令集是自己设计的 32 位定长 ISA，不依赖现成编译器；kernel 用手写汇编，配一个
 汇编器和一个黄金模型。ISA 编码已经冻结（[design.md](docs/design.md) §5）；汇编器、
-黄金模型和测试在 `tools/`（Rust），核在 `rtl/`（P3 完成：4 warp × 4 lane、5 级流水、
-非阻塞访存），两者用同一份程序逐寄存器对拍。
+黄金模型和测试在 `tools/`（Rust），核在 `rtl/`（默认 4 lane × 4 warp、5 级流水、
+非阻塞访存），两者用同一份程序逐寄存器对拍。P6 曾在 U250 上以 150 MHz 跑通。
+R1 的连续启动、协议和扩展形状验证见[验收记录](docs/plan.md#r1-验收记录)。
 
 ## 快速上手
+
+本地回归使用 GNU Make、Bash、Rust/Cargo、Verilator、C++17、Python 3、
+`unzip` 和 `sha256sum`。综合与真实打包另需 Vivado 和 Vitis。
 
 ```bash
 make test                                                        # Rust 测试：ISA + kernel
@@ -16,11 +20,14 @@ make asm SRC=cases/kernels/vecadd/vecadd.s                       # 汇编成 bui
 make sim SRC=cases/kernels/vecadd/vecadd.s ARGS="--trace"        # 在黄金模型里跑
 make sim SRC=cases/kernels/vecadd/vecadd.s ARGS="--help"         # 两个工具的完整选项（clap 生成）
 make rtl-sim                                                    # 把 cases/ 逐个送进 RTL 和黄金模型对拍
+make protocol                                                   # 连续启动、AXI 背压、读写注错
+make shapes                                                     # 检查 4×4、4×8、8×4 的线程编号及寄存器
+make build-check                                                # 用工具替身验证构建失败和重复打包
 make tb-trace                                                   # 编译带 FST 波形的模型（手动跑 tb_core_trace）
 make wave CASE=cases/directed/sum.toml                          # 跑单个 case，波形 dump 到 build/sum.fst
-make synth                                                       # 按 lane 数扫综合/实现（Vivado，几分钟起步）
+make synth SYN_LANES=4                                           # Vivado 独立综合到 opt_design
 make m5                                                          # M5 对照：base / coal / full 三种内存配置
-make regress                                                    # 上面全跑一遍：fmt + clippy + test + lint + 仿真
+make -j4 regress                                                # Rust、RTL lint、对拍、协议、形状和构建检查
 ```
 
 上板：
@@ -28,12 +35,13 @@ make regress                                                    # 上面全跑�
 ```bash
 ./syn/u250/build_xo.sh build/u250                                # RTL → .xo（Vivado package_xo 流程）
 KERNEL_FREQ=150 ./syn/u250/build_xclbin_alt.sh build/u250_150 syn/u250/link_slr2.cfg
-# 板卡机上：先把 shell 切到 xdma（practice.md §2.6），再
+# 链接完成后，板卡机上按 practice.md §2.3、§2.6 编译主机、确认 shell
+./sw/runtime/build.sh
 sudo sw/runtime/skein_run --xclbin <xclbin> --image <vecadd.bin> --workload vecadd
 ```
 
 `make rtl-sim` 每行是 `case 名 + cycles + IPC`（`--stats` 还能看发射 / 提交 / 重发 /
-没发射 / LSU 排队 / LDS / AXI / L1 的分解），33 个 case 全 PASS——每个 case 都按
+没发射 / LSU 占用 / LDS / AXI / L1 的分解），默认 48 个 case 都按
 板上的主机流程跑（AXI-Lite 写 IMEM 和参数 → start → 轮询 done → 扫描口读状态）。
 想单独看某个 case：
 
@@ -59,7 +67,7 @@ cargo run --manifest-path tools/Cargo.toml --bin skein-case -- \
 | 文档 | 内容 |
 |---|---|
 | [docs/design.md](docs/design.md) | 设计说明书：ISA、执行模型、mask 控制流、存储、关键决策 |
-| [docs/plan.md](docs/plan.md) | 阶段计划与验证方法：P0–P7 的交付物、验收标准 |
+| [docs/plan.md](docs/plan.md) | 研发计划、验证方法、R1–R8 进度和历史板测 |
 | [docs/practice.md](docs/practice.md) | 工程手册：RTL 编码规范、U250 上板 |
 
 ## 目录结构

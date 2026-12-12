@@ -36,8 +36,9 @@ end
 统一采用 valid 不被 ready 阻塞的协议：
 
 - `valid` 一旦拉起，必须保持到握手完成（`valid && ready`）。
-- `data` 在 `valid` 期间必须稳定。
-- 接收方可以"不 ready"，但不能"先 ready 后反悔"。
+- `valid && !ready` 时，下一拍必须保持 `valid` 和载荷稳定。握手后可以换成下一笔。
+- 接收方可以在握手之前改变 `ready`。在上升沿双方都为 1，该笔传输即被接受。
+  AXI 的 AW 和 W 分开计，二者都接受之后还要等 B 响应。详见[协议测试](../tb/tb_protocol.cpp)。
 - 不允许组合路径穿透：`ready` 不能组合依赖下游的 `ready` 再回头影响本级的 `valid`
   （会形成组合环）。
 
@@ -175,11 +176,27 @@ end
 `Cannot find any design unit to elaborate`。脚本都在 `syn/u250/`：
 
 ```bash
-./syn/u250/build_xo.sh          # RTL → build/u250/SK_afu.xo（Vivado，几十秒）
-./syn/u250/build_xclbin.sh      # .xo → .xclbin（v++ -l，30–90 分钟，挂后台写 link.log）
+# 复用 P6 的 CU、DDR 和频率配置
+./syn/u250/build_xo.sh
+(cd build/u250 && sha256sum -c SK_afu.xo.sha256)
+KERNEL_FREQ=150 ./syn/u250/build_xclbin_alt.sh build/u250_150 syn/u250/link_slr2.cfg
+
+# 只验证精简版能否经过 system_link，无需等待布局布线
+./syn/u250/build_xo_lean.sh
+XO=build/u250_lean/SK_afu.xo FOREGROUND=1 KERNEL_FREQ=150 \
+    ./syn/u250/build_xclbin_alt.sh build/lean_check syn/u250/link_slr2.cfg --to_step system_link
 ```
 
-踩过的点：
+打包脚本在独立目录生成容器，用 `unzip` 和 `cmp` 比较包内全部 RTL 和头文件，
+成功后更新 `SK_afu.xo` 与 `SK_afu.xo.sha256`。每次压缩包的时间戳可能不同。
+`build_xclbin_alt.sh` 默认使用 `build/u250/SK_afu.xo`，支持通过 `XO` 指定其他输入。
+`build_xclbin.sh` 默认先重新打包再用 `link.cfg` 链接，显式给出 `XO` 时直接复用。
+两者都在输出目录保留 `inputs/<SHA-256>/SK_afu.xo` 快照，实际传给 `v++` 的路径、
+来源和哈希写到 `link.log` 开头。不同并发链接使用不同输出目录。
+默认后台执行，`FOREGROUND=1` 能直接拿到链接的退出码。`--to_step system_link`
+只验证前段链接，不生成可上板的镜像。
+
+以下问题会影响 Vitis 链接。
 
 1. `kernel.xml` 里每个 `m_axi` 端口至少要有一个 `addressQualifier="1"` 的指针参数
    映射上去，否则链接第一步报 *port is not mapped from any kernel argument*；
@@ -187,8 +204,8 @@ end
 2. `kernel.xml` 的 `vlnv` 必须和 IP 的 vendor:library:name:version 一致
    （脚本用 `-vendor skein.com -library kernel -name SK_afu -version 1.0`）。
 3. 登录 profile 里设了 `XILINX_XRT`，链接前要 `env -u XILINX_XRT v++ -l ...`。
-4. 平台默认 kernel 时钟 300 MHz，我们只收敛到 200 MHz：链接带
-   `--kernel_frequency 200`。
+4. 脚本的默认请求频率为 200 MHz。P6 完成布线并通过板测的配置使用
+   `KERNEL_FREQ=150`，新版本仍需看完整时序报告。
 5. IP 要显式关联时钟（`ipx::associate_bus_interfaces -busif … -clock ap_clk`），
    并给 `m_axi_gmem` 声明 `MAX_BURST_LENGTH=1` 和单 outstanding，interconnect
    才知道怎么连。
@@ -225,10 +242,10 @@ XRT 2.21 里标了 deprecated 但仍然是那条 AXI-Lite 通路）：IMEM 镜�
 ```cpp
 xrt::device device(0);
 auto uuid = device.load_xclbin("skein.xclbin");
-xrt::kernel krnl(device, uuid, "SK_afu");
+xrt::kernel krnl(device, uuid, "SK_afu", xrt::kernel::cu_access_mode::exclusive);
 
-// 一块 BO 装下 A/B/C（偏移和 case 里一样）
-xrt::bo bo(device, 1 << 20, krnl.group_id(0));
+// 一块 BO 装下 A/B/C，gmem_base 在 kernel.xml 中的参数 id 为 8
+xrt::bo bo(device, 1 << 20, krnl.group_id(8));
 uint64_t base = bo.address();
 // 写 IMEM 镜像（ADDR → WDATA → WE=1 每个字一次）、写参数，再写 GMEM_BASE
 krnl.write_register(0x030, (uint32_t)base);
@@ -237,19 +254,24 @@ krnl.write_register(0x000, 1);                  // CTRL.start
 while (!(krnl.read_register(0x000) & 2)) {}     // 轮询 done
 ```
 
-在板卡机上编译（开发机的 glibc/boost 可能与 XRT 不匹配）：
+主机读 `SHAPE` 后检查 `--bdim` 是否为整 warp 且不超过容量。内置负载没有按
+`BID` 分工，只接受 `--grid 1`。IMEM 镜像需为 1–4,096 个小端指令字。
+运行前先填充输出区，运行后从主机侧独立计算所有结果。下面从仓库根目录编译并
+检查 8 线程的 64×64 矩阵乘，编译机和板卡机分开时还需复制汇编所得的镜像。
 
 ```bash
-g++ -O2 -std=c++17 -Wno-deprecated-declarations skein_run.cpp \
-    -o skein_run -lxrt_coreutil -luuid -pthread
+make asm SRC=cases/bench/sgemm64/sgemm64.s
+./sw/runtime/build.sh
+sudo sw/runtime/skein_run --xclbin build/u250_150/skein.xclbin \
+    --image build/sgemm64.bin --workload sgemm64 --bdim 8
 ```
 
 ### 2.4 板卡限制与 SLR/DDR 映射
 
-- 平台的三个 DDR4 子系统按 `preopt.tcl` 里的 pblock 分别落在 **SLR0（`DDR[0]`/mem00）**、
-  **SLR2（`DDR[1]`/mem01）**、**SLR3（`DDR[2]`/mem02）**；SLR1 没有内存控制器。
-  `--connectivity.slr` 把 CU 钉到哪个 SLR，`--connectivity.sp` 就把它的数据绑到那个
-  SLR 的内存上（`syn/u250/link_slr*.cfg`）。
+- `--connectivity.slr` 指定 CU 的区域，`--connectivity.sp` 选择数据通道。
+  P6 镜像的 `device_topology` 把 `DDR[0..3]` 分别标为 SLR0–3。
+  `link_slr2.cfg` 指定 CU 在 SLR2、数据走 `DDR[1]`。只看配置不能断定路径局限在
+  同一区域，实际跨区连线需查带平台的布线报告，见[计划 R7](plan.md#r7-单核选型与上板)。
 - SLR0 最挤：XDMA/interconnect/`clkwiz_aclk_kernel_*` 都在里面，整个设计在 SLR0 已经
   占到约 28% 的 CLB；SLR2 约 6%，SLR3 基本是空的。P6.3 把 CU 钉在 SLR0 时，512-bit
   AXI 打进去会堵到拥堵等级 6、全局布线几小时不收敛；换 SLR 是首选手段。
