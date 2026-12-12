@@ -1,411 +1,346 @@
-# 计划与验证
+# Skein 研发计划与验证
 
-阶段顺序是 P0 → P7，每个阶段给出目标、交付物和验收标准。当前进度只看
-[README](../README.md) 里的一行说明，不在这里维护状态。
+## 当前进度
 
-## 里程碑
+**2026-12-13 · 基线 `9174663` · 下一项 [R1.1 连续启动测试](#第一条回归怎么写)**
 
-| 里程碑 | 阶段 | 演示内容 |
+P0–P6 已完成。4 lane × 4 warp 的单核在 U250 上以 150 MHz 跑通了向量加和
+64×64 整数矩阵乘。下一阶段先解决异常重启后读到旧数据却报告成功的问题，
+再研究如何在布线、存储端口和 DDR 带宽有限的条件下提高有效吞吐。
+
+全文按 **lane × warp** 写核的形状。4×4 表示一次发射一条 warp 指令，最多由
+4 个 lane 同时执行，调度器可在 4 个 warp 之间切换。16 个线程可以同时驻留在核里。
+
+| 轮次 | 要做的决定 | 已有证据与缺口 |
 |---|---|---|
-| M1 | P1 | 单 lane 核心算出 45 |
-| M2 | P2 | 波形里看到 N 个 lane 同时算 vecadd |
-| M3 | P3 | IPC 曲线：单 warp vs 4 warp |
-| M4 | P4 | mask 控制流演示：IF/ELSE + 循环里部分 lane 退出 |
-| M5 | P5 | 带宽/事务数对比表 |
-| M6 | P6 | 板上跑 sgemm，与仿真结果比对 |
-| M7 | P7 | 张量单元加速比（可选） |
+| [R1](#r1-正确性与回归) | 什么时候可以向主机报告完成？ | 原回归 33 项通过，连续启动和总线错误已复现，待修复 |
+| [R2](#r2-寄存器堆) | 能否保留组合读，同时节省寄存器和选通逻辑？ | LUTRAM 原型已独立布线，待集成 |
+| [R3](#r3-性能计数与基准程序) | 怎样区分有效工作、重发和等待？ | 已有仿真对照，待补计数器和基准程序 |
+| [R4](#r4-取指与调度) | 缩短发射间隔和增加 warp 各值多少？ | 短取指原型已仿真，缺时序对照 |
+| [R5](#r5-共享内存与访存调度) | 片上访问能否和 DDR 等待重叠？ | 已测 bank 冲突，待验证独立调度 |
+| [R6](#r6-全局访存并发) | 同时处理几次 L1 缺失才划算？ | 已测延迟敏感性，待测多笔在途请求 |
+| [R7](#r7-单核选型与上板) | 多加 warp 还是多加 lane？ | 已测四组独立实现，候选方案待完整链接和板测 |
+| [R8](#r8-多核与多通道) | 增加计算单元和 DDR 通道各能带来多少吞吐？ | 待测单核扩展上限 |
+| [P7](#p7-张量单元) | 专用矩阵单元值得占用多少资源？ | 可选，暂缓，保留原阶段编号 |
 
-## P0 — ISA 冻结 + 汇编器 + 黄金模型
+**如何更新**　每完成一项，在下方勾选对应任务，写下提交号、验证命令或报告位置、
+结果和取舍理由，同步更新本节日期、下一项和对应行。决定保留原设计时也记录
+数据和原因。本文中的**评审实验**来自临时副本，原型和故障注入用例均未合入。
+[历史里程碑](#历史里程碑)记录已提交的实现，[验证方法](#验证方法)列出可直接运行的命令。
 
-**目标**：在写 RTL 之前，先把指令集冻结，写一个只做翻译的汇编器和一个可执行的语义
-参考，并用它们跑通手写的 mask 序列。
+## R1 正确性与回归
 
-**交付物**
+一条 load 发出后，warp 可以继续执行。若随后遇到非法指令，核能停止取指，已经发给
+内存的请求仍可能返回。先把跨程序的状态隔离做好，再增加访存并发度。
 
-- 冻结 [design.md](design.md) §5 的编码：类 + 子码的主操作码段分配、`pred`/`func`
-  字段、立即数和分支偏移宽度、保留编码、寄存器/谓词/mask 编号、`STATUS` 错误码。
-  `tools/src/isa.rs` 是编码的唯一来源，汇编器和黄金模型都从它取定义。
-- `tools/src/asm.rs`：Rust 汇编器，编译成 `skein-asm`。
-  - 只做翻译：一行一条指令（认标签、去注释、编码成 32 位字），唯一的伪指令是
-    `LI rd, imm`（展开成 1–3 条 `ADDI`/`LUI`/`LUM`/`ORI`）。
-  - 控制流和掩码序列由 kernel 手写，模板见 [design.md](design.md) §6。
-  - 不做编译检查：跨区域跳转、`BAR` 的 mask、掩码寄存器压力都不管
-    （`BAR` 由硬件在运行时兜底）。
-  - 输出：IMEM 二进制镜像（每字 32 位小端）。
-- `tools/src/golden.rs`：黄金模型（`skein-run`）。per-lane 寄存器/谓词、执行 mask `M`、
-  保存 mask 的 GPR、统一分支、mask 指令、`SHFL`/`VOTE`、两个地址空间和错误码；支持
-  launch 形状（`GRID_DIM`/`BLOCK_DIM`，非法 `BLOCK_DIM` 在 start 时报 `BAD_LAUNCH`）；
-  支持 `--trace`、`--stats` 和 `--dump-state`（dump 里包含 `M`、全部 GPR 和 `op_counts`）。
-- `tools/tests/`：`cargo test` 跑的集成测试。
-  - 定向 ISA 测试：每条指令至少一条，含错误码。
-  - kernel 测试：手写的 mask 序列（`IF/ELSE` merge、循环收窄、continue、按 lane 的
-    break）、`cases/kernels/vecadd/vecadd.s`，以及 4 warp x 4 lane 协作搬 shared + `BAR`
-    的 `cases/kernels/matmul/matmul.s`，都在黄金模型里逐 lane 比对。
-- 定稿 `SK_config.vh` 参数。
+### 第一条回归怎么写
 
-**验收**：vecadd 在黄金模型里算出正确结果；kernel 测试全部通过；非法的指令和操作数
-被汇编器拒绝（控制流正确性靠模板、测试和代码审查）。
+- [ ] **R1.1** 在 [tb](../tb/) 增加一个复用同一 `SK_top` 实例的定向测试。
+  通过 AXI-Lite 装载、启动、轮询和读回，两次启动之间不复位，不插入额外等待。
+  测试必须能在 `9174663` 上稳定报出下面的差异，并接入回归。
 
-**状态**：已完成（`make test` 跑 48 条 Rust 测试：38 条 ISA + 10 条 kernel；
-`make asm` 出 `.bin`，`make sim` 用黄金模型跑）。
+| 步骤 | 激励 | 应观察到的结果 |
+|---|---|---|
+| 准备 | 1 个 block、4 个线程，读延迟 180 拍，字节地址 0 和 64 处分别写入 77 和 88 | 两个字落在不同的 64 B 缓存行 |
+| 程序 A | `LDG r1,[r0]` → `NOP` → 非法字 `0x0000003b` → `EXIT` | 读请求发出后触发 `BAD_INSN` |
+| 程序 B | 收到 A 的完成状态后立即装载 `LDG r1,[r0+64]` → `EXIT` | 状态 `OK` 且 `r1 = 88`。基线报 `OK`，却读到 **77** |
 
-## P1 — 单 lane 最小核
+对照组复位后用相同初值和 180 拍读延迟单独运行 B，lane 0 的 `r1 = 88`。
+再改变读延迟和总线背压，排除靠固定延时
+碰巧通过的实现。波形同时看 `start/done`、取指有效位、AXI 读握手、LSU 回写和 warp 编号。
 
-**目标**：一条 lane 的取指、译码、执行、写回闭环（1 warp × 1 lane）。
+### 让每笔请求有且只有一个结果
 
-**交付物**
+- [ ] **R1.2** 修复 [SK_core](../rtl/core/SK_core.sv) 的异常结束。停发并锁存首个错误，
+  清除含 `f2_valid_q` 在内的流水有效位。完成已承诺的 AXI 事务，覆盖写地址和写数据
+  只握手其一的情况，隔离旧响应后再允许重启。R1.1 读回 88。另测 4 个 warp 报错后
+  用 1 个 warp 跑 `EXIT`，其后放不可达非法字，旧 warp 3 不得再触发异常。
+- [ ] **R1.3** 修复 [L1](../rtl/mem/SK_l1_cache.sv) 的结束写回。仅执行 `EXIT` 时
+  基线接受了两次 flush。每个 block 只接受一次，结束后缓存空闲。给索引 0 和 255
+  的脏行分别注入 `SLVERR`，两者都要结束并报告失败。基线前者超过 10,000 拍未完成，
+  后者误报成功。只在收到成功写响应后清除对应脏位，并验证替换写回和失败后重启。
+- [ ] **R1.4** 对齐 [AXI 主口](../rtl/mem/SK_axi_master.sv) 和
+  [合并器](../rtl/mem/SK_coalescer.sv) 的读数据与错误状态。`SK_L1=0` 时最后一拍
+  读数据先于错误到达，基线吞掉读错。对 base、coal、full 三种配置分别注入读写错误，
+  检查失败可见、请求不重复、错误响应不作为有效数据写回。
+- [ ] **R1.5** 修复 [控制口](../rtl/top/SK_ctrl.sv)。主机暂停接收读响应时，
+  即使核运行结束，`RVALID && !RREADY` 期间的 `RDATA/RRESP` 也保持稳定。
+  验证全写、部分写和 `WSTRB=0`，后者不得改寄存器或触发启动。
 
-- `rtl/SK_pkg.sv`：译码结果、ALU 微操作、mask 指令和 STATUS 的类型定义。
-- `rtl/lib/SK_dp_ram.sv`：BRAM 模板（一个写口 + 一个同步读口），IMEM 用它。
-- `rtl/mem/SK_imem.sv`：指令存储，PC 取指；主机装载口已经有了（P6 接 AXI-Lite）。
-- `rtl/core/`：`SK_decode.sv`（译码 + 保留编码检查）、`SK_regfile.sv`（LUTRAM，3 读 1 写，
-  外加一个仿真用扫描口）、`SK_alu.sv`（RALU + 立即数 ALU + 比较器）、`SK_mask.sv`
-  （1 位 `M` 的 mask 单元，含 `.P`/`.PM`）、`SK_lsu.sv`（地址、对齐、访存通道），
-  以及 2 级流水的 `SK_core.sv`（取指 / 译码+执行+写回，统一分支在执行级解析）。
-- `tb/tb_core.cpp`：Verilator testbench + IMEM/shared/global 内存模型：喂输入、跑、
-  dump 状态。定向用例在 `cases/directed/`（`sum.s` + `sum.toml` 这样成对放）。
-  汇编器编不出非法程序，所以
-  BAD_INSN（保留编码）和 PC_OOB（跳出 IMEM）两个用例直接在 `.toml` 里给指令字。
-- 跑通 `sum = 0; for (i = 0; i < 10; i++) sum += i;`，得到 45。
+### 让测试能够发现错误
 
-**验收**：`make rtl-sim` 跑通 5 个单 lane 汇编程序（sum / alu / if-else / mem / sreg）、
-BAD_INSN / PC_OOB 两个错误码用例和单 lane 版 vecadd，状态与黄金模型逐寄存器一致。
+- [ ] **R1.6** 统一 [黄金模型](../tools/src/golden.rs)、[译码](../rtl/core/SK_decode.sv)
+  和 [取指](../rtl/mem/SK_imem.sv) 的边界语义。区分已装载长度和 4,096 字容量，
+  在写入前拒绝 4,097 字镜像。覆盖无 `EXIT`、`JMP +65536`、负地址、基址加偏移溢出、
+  保留谓词字 `0x00090050`。按 [ISA](design.md) 明确错误码和 trap PC，模型不崩溃，
+  硬件不因提前截位而访问错误位置。
+- [ ] **R1.7** 对齐 [测试台](../tb/tb_core.cpp) 和 [XRT 主机](../sw/runtime/skein_run.cpp)
+  的启动参数。`grid=0` 保留给硬件检查，预期 `BAD_LAUNCH`。对 `--grid` 实现按
+  `BID` 分工或显式拒绝不支持的值。原版 `sgemm64` 用 8 线程只写了 2,048 个结果，
+  两个模拟器却一致。限制启动形状或修正遍历，预填输出并用独立 CPU 参考检查全部 4,096 项。
+- [ ] **R1.8** 消除 [顶层](../rtl/top/SK_top.sv)、核和软件扫描口写死的 2 位编号。
+  按 `SHAPE` 读出 4×4、4×8、8×4 的所有线程，用 `TID/WID/LANEID` 检查编号 4–7
+  不再别名到 0–3，再对扩展配置做逐寄存器对拍。
+- [ ] **R1.9** 修复 [构建依赖](../Makefile) 和 [打包流程](../syn/u250/)。
+  改 `SK_config.vh` 能触发重编，`make m5` 任一构建或用例失败都返回非零。
+  核对新 `.xo` 的哈希和链接输入，重复打包精简配置不产生 `rtl/rtl`。
+  给 L1 的 `dn_addr_o` 接完整信号再取位，复查 `Synth 8-2900` 和地址对齐测试。
 
-**状态**：已完成。核是 2 级而不是 5 级——BRAM 取指一拍、执行级同拍写回，够跑通单 lane
-的全部语义；N lane 和 5 级流水分别在 P2、P3（和调度器、scoreboard 一起）展开。
+**R1 验收**　默认配置的 `make regress` 保留原 33 个用例，新增反例在修复前失败、
+修复后通过。对需专用测试台的故障注入单列结果，记录各配置的 PASS、SKIP、FAIL 和
+跳过原因。正常结束、异常结束、紧接着下一次启动都要覆盖。
 
-## P2 — N lane SIMT
+## R2 寄存器堆
 
-**目标**：把单 lane 复制成 `SK_NUM_LANES` 个 lane，共享 PC 和执行 mask `M`，写回、
-访存、谓词写都按 lane 门控；顺手修掉黄金模型允许写 `r0` 的分歧。
+4×4 下共有 4 × 4 × 32 × 32 = 16,384 位通用寄存器数据。
+[寄存器堆](../rtl/core/SK_regfile.sv)需要三个组合读口、一个调试读口和按 lane
+写入。整堆同拍清零会限制 RAM 推断。可以只清“本轮写过”标志，用读口选择逻辑
+让未写位置返回零，代价是额外的有效位、读口复制和选择延迟。
 
-**交付物**
+- [ ] **R2.1** 保留 FF 基线，加入可切换的 LUTRAM 版本。验证 `r0`、掩码写、
+  `FMA` 读取旧目标值、ALU 与 LSU 同时写回、连续 block 清零和调试读口。
+  同一输入逐项对拍，并解释任何周期变化。
+- [ ] **R2.2** 固化 [R7 的独立实现流程](#r7-单核选型与上板)。比较推断出的
+  RAM 类型、LUT、FF、建立和保持余量、最慢路径。若读口拖慢时钟，按每秒有效工作量
+  和单位面积吞吐决定是否切换默认实现。
 
-- `SK_regfile` 加 `LANES` 维度（每 lane 3 读 1 写 + 扫描口加 lane 选择）；
-  `SK_core` 按 lane 例化 `SK_alu`，写回数据/门控都变成 per-lane；`SK_mask` 的 `M`
-  和谓词输入扩到 N 位；`SHFL` 走 N×N 交换网络，`VOTE` 是 N 位归约后广播。
-- `S_LANEID` / `S_TID = WID × WARPSZ + LANEID` 由核按 lane 算；`shape_o` 输出
-  `{NWARP, NUM_LANES}`，testbench 和 runner 都从它拿形状，不再各写一份常量。
-- 访存多周期：一条 `LDS/STS/LDG/STG` 占 `SK_NUM_LANES` 拍，按 lane 顺序每拍一条
-  （没 active lane 也照走），期间冻结取指和 E 级译码结果；出错即停在这条 lane 上，
-  出错之后的架构状态不作为保证（见 [design.md](design.md) §5.5）。
-- 黄金模型只修 `r0`：写 `r0` 被丢弃（和 RTL 的寄存器堆一致），访存语义不动。
-- 用例框架：`skein-case` 用 `tb_core --print-shape` 探形状做 SKIP 判定；golden 报错时
-  只比 `status` 和 `pc`，不再刷一屏无意义的 GPR 差异。8 个单 lane 用例改成单 warp ×
-  4 lane，新增 `kernels/matmul/rows4`（多 lane `LDS/STS` + `BAR`）。
-- lane 数扫描：`syn/synth_core.tcl` + `make synth`，在 xcu250 上按 4/8/16 lane 各综合
-  一遍，记录 LUT/FF/DSP/URAM 和 200 MHz 下的 WNS（数据见 design.md §12.6）。
+## R3 性能计数与基准程序
 
-**验收**：`make regress` 全绿；`make rtl-sim` 是 10 PASS / 4 SKIP / 0 FAIL，SKIP 只剩
-需要多 warp 的 `vecadd/warp4` 和 `matmul/{rows16,rows23,bdim8}`；综合数据记录在案。
+- [ ] **R3.1** 修正 [计数器](../rtl/perf/SK_perf.sv) 与 [事件连线](../rtl/core/SK_core.sv)。
+  `lsu_busy` 表示有请求槽被占用，`axi_stall` 当前接 `axi_busy`。分开统计总线忙、
+  握手等待、无指令可发、重发和结束写回，补活跃 lane 数及 `STS` 冲突轮数。
+  用短程序手算检查。正常排空时核对 `issued = retired + replay`，互斥周期分类之和
+  等于 `perf.cycles`，可重叠事件另列。
+- [ ] **R3.2** 保留[原版矩阵乘](../cases/bench/sgemm64/sgemm64.s)，逐步加入下表的
+  对照程序。固定 16 线程和输入，每版都用独立参考验证 4,096 个输出。记录寄存器数、
+  程序长度、共享读写、AXI 事务和总周期，另用固定种子的随机数据检查漏写。
+- [ ] **R3.3** 把向量加、矩阵乘、连续 ALU、bank 冲突和混合访存做成可重复的测试集。
+  固定工作量，扫描额外 AXI 延迟 0、20、80 拍，分别给出核内周期、有效吞吐和等待分布。
 
-**状态**：已完成。`SK_NUM_LANES` 冻结在 4（依据见 design.md §12.6）；RTL 仍然只跑
-1 条 warp，多 warp 和 5 级流水在 P3。
+**评审实验**　4×4，full，AXI 额外等待 20 拍。每版完成 262,144 次有效整数乘加，
+AXI 均为 768 读、256 写。`LDS` 按 warp 请求计数。
 
-## P3 — 多 warp 调度 + scoreboard
+| 逐步改变程序 | 核内周期 | 退休指令 | LDS |
+|---|---:|---:|---:|
+| 原版，每次累加一个结果 | 997,613 | 696,616 | 131,072 |
+| 每线程同时累加 4×4 个结果，指针递增 | 299,892 | 148,288 | 32,768 |
+| 再将 k 循环展开 4 次 | 284,532 | 136,000 | 32,768 |
+| 再让相邻 lane 写相邻列 | 267,669 | 135,804 | 32,768 |
+| 再保留 A 的行主序，简化协作搬运 | 256,339 | 115,276 | 32,768 |
 
-**目标**：多个 warp 交替执行，用访存延迟隐藏换吞吐。
+最后一版每个 k 读 4 个 A 和 4 个 B，复用到 16 个累加器。IPC 从 0.698 降到
+0.450，同频下完成同一问题的速度却提高到原来的 3.89 倍。比较硬件前先固定程序版本，
+否则很难区分软件复用和硬件并行各自的贡献。这组加速仅在仿真中测得。
 
-**交付物**
+## R4 取指与调度
 
-- 核拆成 5 级：S1 调度 / S2 取指 / S3 译码 / S4 执行 / S5 提交，取指是两级寄存器
-  （BRAM 一拍延迟，PC 要和指令一起进 IF/ID）。每条 warp 最多一条指令在流水里：
-  发射间隔 4 拍，寄存器堆写一定在下一次读之前落地，所以**不做前递**，也不会中途卡住
-  某一级（design.md §7）。
-- `rtl/sched/SK_scheduler.sv`：轮询发射 + warp 状态（RUN / BAR / DONE）；
-  `rtl/sched/SK_bar_unit.sv`：块内屏障（所有还活着的 warp 到齐才放行）。
-- `rtl/sched/SK_scoreboard.sv`：每 warp 一份"哪些 GPR 在等 `LDG`/`LDS`"的 bit；
-  译码级查出 RAW / WAR 就把这条指令**重发**（丢空泡 + PC 回退），别的 warp 继续。
-- `rtl/core/SK_lsu.sv` 改成非阻塞：每 warp 一个请求槽，轮询服务，一拍一条 lane；
-  `LDG/LDS` 的数据回写到寄存器堆（和流水线提交抢同一个写口时让一拍），`STG/STS`
-  是 posted write，`BAR`/`EXIT` 之前必须排空。
-- `rtl/perf/SK_perf.sv`：`CYCLE` / `INST_ISSUED` / `INST_RETIRED` / `REPLAY` /
-  `BARRIERS` / `STALL_NO_WARP` / `LSU_BUSY`，清单见 [design.md](design.md) §13。
-- 用例框架：`perf` 进 dump，`skein-case` 报 IPC，`INST_RETIRED` 和黄金模型的 `steps`
-  对拍。
+[调度器](../rtl/sched/SK_scheduler.sv)限制每个 warp 同时只有一条指令在主流水中。
+在纯计算、始终有工作时，W0 在第 0 拍发射，下一次最早在第 5 拍。四个 warp 的稳态
+顺序为 `W0 W1 W2 W3 空`，最多每拍发射 0.8 条 warp 指令。增加 warp 可以填补空拍，
+也会增加寄存器容量和读口选择范围。去掉一拍取指寄存可能拉长组合路径。
 
-**验收**：4 warp 并发跑 vecadd 结果正确；IPC > 0.5（单 warp 时应当 < 0.3）。
-这两条从报告里的 IPC 数字看，不写进 case——case 只描述输入和期望状态，
-吞吐是拿 `--stats` 观察的指标。
+- [ ] **R4.1** 用每个 warp 连续执行 2,000 条 `ADDI r1,r1,1` 的程序，分别测 1–4 个
+  活跃 warp 的发射序列。复核评审原型中 4 个 warp 从 10,268 拍降到 8,267 拍的结果。
+  检查分支、重发、`BAR`、`EXIT`、trap 后的指令、PC 和 warp 编号始终对齐。
+- [ ] **R4.2** 对照原取指 4×4、短取指 4×4 和原取指 4×8。用 R3 的程序复测并布线。
+  评审中缩短取指后，原矩阵乘从 997,613 拍降至 886,459 拍，向量加仅从 15,199 拍降至 15,181 拍。
+  依据各负载的周期和时钟一起选型，注明新增的寄存器或旁路代价。
 
-**状态**：已完成。`make rtl-sim` 14 PASS / 0 SKIP / 0 FAIL（`vecadd/warp4` IPC 0.63、
-`matmul/rows16` 0.72、`vecadd/warp1` 0.19）；4 lane 的核在 200 MHz 下综合 WNS
-+0.43 ns、24463 LUT / 18662 FF（数据见 design.md §12.6）。
+## R5 共享内存与访存调度
 
-## P4 — mask 控制流单元 + warp 协作指令
+[LSU](../rtl/core/SK_lsu.sv)为每个 warp 保存一个请求，服务时一次只处理一条。
+因此另一个 warp 的共享内存读也可能排在慢速全局读之后。先分清等待前一条请求和
+[共享内存](../rtl/mem/SK_smem.sv)自身的 bank 冲突各占多少。
 
-**目标**：把 §6 的手写 mask 序列真正跑起来，验证分支、部分 lane 退出循环和
-`break/continue`。
+- [ ] **R5.1** 让 4 个 warp 各执行 200 次 `LDS`，对照同址广播、相邻 lane 相距
+  4 B 和 16 B。后两者在评审中分别用了 3,481 和 10,681 拍，额外冲突轮数为 0 和
+  2,400。补测 `STS` 冲突、同址写优先级、部分 lane 生效和读写数据。
+- [ ] **R5.2** 一条 warp 发起长延迟 `LDG`，另一条执行无关 `LDS`。先保留每 warp
+  一个请求槽，分开调度 shared 和 global。用波形证明等待 DDR 时仍有共享读完成，
+  检查回写争用、公平性和屏障排空，比较混合程序总周期及连续两笔请求的启动间隔。
 
-**交付物**
+## R6 全局访存并发
 
-- `rtl/core/SK_mask.sv`：`M`（N 位）+ GPR 操作数的 mask 指令
-  （`MSAVE/MREST/MMOV/MAND/MANDN/MOR/MNOT/MAND.P/MANDN.P/MOR.P/MCLR.P/
-  MAND.PM/MANDN.PM/MOR.PM`）；`.P`/`.PM` 只用 `M` 过滤谓词，`.PM` 同拍写 `M`。
-- 统一分支：`BRZ/BRNZ` 在 S4 执行级解析（GPR 里的 mask 值在流水里已知，见 P3 的
-  五级流水），`JMP` 无条件跳转。
-- kernel 集成：`cases/kernels/mask/` 里的手写 mask 程序直接生成可上板的 IMEM 镜像。
-- `SHFL.IDX/UP/DOWN/BFLY`：执行级的 N×N lane 交换网络（`src_lane` 由 `rb` 算，
-  越界或源 lane 不在 `M` 里时返回自己的值）。
-- `VOTE.ANY/ALL`：`M & pred_word` 后面的 OR/AND 树，结果写所有 lane 的 GPR，
-  直接接 `BRZ/BRNZ`。两者的语义见 [design.md](design.md) §5.4 和 §12.10。
-- 测试：
-  - `IF/ELSE`、嵌套 `IF/ELSE`、无 `ELSE` 的 `IF`。
-  - `LOOP`：部分 lane 在不同迭代退出；所有 lane 同一轮退出。
-  - `break/continue`：最内层循环、嵌在 `IF/ELSE` 里的 `break/continue`；
-    终止型语句改变 continuation mask 的数据流；`break` 写在 `IF/ELSE` 的 then 里时
-    else 路径的 lane 不能被误删。
-  - `.PM`：`rd` 和 `M` 同拍更新，且用的是旧 `M`；结果被 `& full` 夹住。
-  - mask 指令的 GPR 操作数要求 warp 一致（模型侧检查，硬件不查）。
-  - 汇编器静态检查：不做（P0 已定 asm 只做编码转换），控制流正确性靠模板、用例和审查。
-  - 不变式：每个 `ENDIF`/循环出口后，`M` 恢复到预期值；没有 lane 被永久丢失。
+L1 目前一次只跟踪一个未完成的缺失。增加缺失记录项（MSHR）需要连同合并器和
+AXI 接口一起验证。上游加深队列后，下游仍可能一次只能处理一笔事务。
+在基线仿真中，把 AXI 额外延迟从 20 拍降到 0 拍，向量加从 15,199 拍降至 10,091 拍，
+原矩阵乘从 997,613 拍降至 978,671 拍。优先用向量加观察延迟隐藏的效果，再用矩阵乘
+检查新增控制逻辑的开销。
 
-**验收**：结构化控制流与 warp 协作（`SHFL.BFLY` 求和、`SHFL.UP` 前缀和、
-`VOTE.ANY/ALL` 分叉）在 RTL 和黄金模型上逐 lane 状态一致；非法指令/操作数由汇编器
-按现有规则拒绝（不做控制流静态检查）；IF/ELSE 模板的 MASK 类指令计数由测试钉住
-（9 条，模板改动会立刻反映）。
+- [ ] **R6.1** 先在不同 warp 之间重叠请求，对照 1、2、4 个在途缺失。在不同延迟下
+  记录真实在途数、队列满周期、读写带宽、总周期和资源。队列常空时优先排查发射端。
+- [ ] **R6.2** 跟踪每个响应所属的 warp、目标寄存器和 lane 掩码。覆盖同一行读写、
+  同索引替换、背压、错误和结束排空。若同一 warp 允许多笔 load，
+  [scoreboard](../rtl/sched/SK_scoreboard.sv)只能清除已完成的目标，验证剩余依赖
+  仍会阻止过早读写。用 R1 的连续启动测试检查每种深度。
 
-**状态**：已完成。`cases/kernels/mask/` 11 条程序（发散/嵌套/无 ELSE 的 IF、统一退出和
-按 lane 退出的循环、continue、break、`.PM`、`SHFL`、`VOTE`）双仿真器对拍通过，
-`make rtl-sim` 25 PASS / 0 SKIP / 0 FAIL；`make test` 39 条 ISA + 14 条 kernel + 2 条
-case 用例。
+## R7 单核选型与上板
 
-## P5 — 内存层次
+**评审实验**　Vivado 2022.1，`xcu250-figd2104-2L-e`，顶层
+[SK_afu](../rtl/top/SK_afu.sv)，仅约束 `ap_clk` 为 5 ns。下表为独立布局布线
+（OOC）结果，未包含平台 shell。四组均占 16 个 RAMB36 和 1 个 URAM。
+WNS 是最差建立时间余量，负值表示未达目标时钟。
 
-**目标**：从"能跑"到"跑得不难看"。
+| 形状与寄存器堆 | LUT | FF | DSP | WNS (ns) | 最慢路径 |
+|---|---:|---:|---:|---:|---|
+| 4×4 FF | 33,002 | 23,167 | 12 | +0.161 | DSP → 执行级写回寄存器 |
+| 4×4 LUTRAM | 18,208 | 7,656 | 12 | +0.056 | LSU 状态 → 剩余 lane 掩码 |
+| 4×8 LUTRAM | 23,132 | 9,686 | 12 | −0.089 | 指令 URAM → 寄存器选择 → DSP |
+| 8×4 LUTRAM | 30,468 | 10,339 | 24 | −0.595 | LSU 请求选择 → 剩余 lane 掩码 |
 
-**交付物**
+4×4 换 LUTRAM 后少用约 45% 的 LUT，同时建立余量变小。4×8 和 8×4 都能容纳
+32 个线程，前者增加可轮换的上下文，后者每次发射能算更多 lane。两者在 5 ns 下
+都还有违例。可先试把 LSU 选中的请求寄存一拍，观察布线延迟和启动间隔如何变化。
 
-- `rtl/mem/SK_coalescer.sv`：同一 cache line 的 active lane 合并成一次事务。
-- `rtl/mem/SK_smem.sv`：多 bank shared memory + 冲突检测与 replay。
-- `rtl/mem/SK_axi_master.sv`：AXI4 主口（P6.2 起 512-bit、一次一整行 64 B，
-  上游仍是 64-bit beat 接口）。
-- `rtl/mem/SK_l1_cache.sv`：16 KB 直接映射、写回 + 写分配、单 MSHR，跑完 flush 脏行。
-- `tb/tb_top.sv` + `tb/tb_axi_mem.sv`：核 + AXI 从机的仿真顶层，延迟可配（M5 用 20 拍）。
-- `AXI_*` / `L1_*` / 指令分类性能计数器（M5 的对比表用，见 design.md §13）。
-- `cases/bench/`：streaming vecadd（n=1024）和 64×64 int32 sgemm（ISA 没有 FPU，
-  先用整数模拟），加 `make m5` 出 base / coal / full 对照表。
+- [ ] **R7.1** 在通过回归的候选上重跑同口径实现。固定输入和总工作量，分别测相同
+  线程数与用满硬件两种场景。记录分块差异、LUT/FF/BRAM/URAM/DSP、建立与保持余量，
+  在最慢路径中拆开逻辑和布线延迟。保留能解释面积与速度取舍的候选。
+- [ ] **R7.2** 从已上板的 [SLR2 链接配置](../syn/u250/link_slr2.cfg) 起步。
+  核对目标平台的内存映射，固定 CU 位置和频率，对照 `DDR[1]` 与 `DDR[2]`。
+  查完整链接的实际跨 SLR 路径、拥塞、时序和资源。用镜像哈希关联报告与板测。
+- [ ] **R7.3** 在时序收敛的镜像上跑 smoke、向量加、原版和优化版矩阵乘。与 CPU
+  参考逐项比对，分开报告核内时间和含 PCIe 传输的端到端时间，说明最终选择的配置
+  在哪些工作负载上会退步。
 
-**验收**：64×64 int32 sgemm 跑通且逐元素和参考一致；访存合并后总线事务数相比
-未合并版本下降 ≥ 4 倍（vecadd 读写各 4×，sgemm 读 4×）。
+## R8 多核与多通道
 
-**状态**：已完成。`cases/bench/` 里是 streaming vecadd（n=1024）和 int32
-sgemm 64×64（A 转置进 shared，内层 LDS 无 bank 冲突）；`make m5` 用 base / coal /
-full 三种配置出对照表（design.md §12.11）：vecadd 的读+写事务下降到 1/4，
-sgemm 的读事务下降到 1/4、写由 L1 从 4096 笔压到 256 笔；20 拍延迟下 full 相比
-coal：vecadd 21086 → 14540 拍、sgemm 1075168 → 995036 拍。定向用例补了
-`directed/coalesce`（同 line 合并 / 同 word 冲突写 / 跨 line）和 `directed/smem_conflict`
-（4 轮 bank 冲突 + 同地址广播），越界由 `errors/gmem_oob` 覆盖。`make rtl-sim` 30 PASS。
-4 lane + 默认配置的综合结果 WNS +0.538 ns @200 MHz（LUT 32.3K、BRAM 16），
-§1 的面积预算跟着放宽到 35K LUT（P6 加了主机接口/512-bit master 之后是
-33.2K LUT、WNS +0.523 ns，见 design.md §12.6）。
+- [ ] **R8.1** 先比较一个和两个计算单元（CU）。按 block 划分任务，写区间按 64 B
+  行对齐且互不重叠。检查尾块、`BID`、各 CU 的 BO 分配和基址。当前
+  [核内配置](../rtl/SK_config.vh)和主机缓冲区都使用 1 MiB 窗口，扩大数据集前同步核对边界。
+- [ ] **R8.2** 固定总工作量，对比多核共享一个 DDR 通道和各用独立通道。
+  记录吞吐、每通道带宽、每千 LUT 吞吐与扩展效率 `吞吐(N) / (N × 吞吐(1))`。
+  结合单核利用率、跨区布线和主机时间判断下一份资源应投入计算、访存还是数据搬运。
 
-## P6 — 上板 U250
+## P7 张量单元
 
-**目标**：把 GPU 变成一张真正的加速卡。
-
-**交付物**
-
-- `rtl/top/SK_ctrl.sv`：AXI-Lite 控制口（§5.6 的寄存器表、IMEM 装载口、调试扫描口，
-  多 block 的启动序列）。
-- `rtl/top/SK_top.sv`：`SK_ctrl` + `SK_core` + AXI 主口，仿真和上板共用的一层。
-- `rtl/top/SK_afu.sv`：Vitis RTL kernel 壳（`ap_clk`/`ap_rst_n` + 标准控制口 +
-  512-bit AXI 主口）。
-- `syn/u250/`：`v++` 打包脚本（kernel → `.xo` → `.xclbin`）。
-- `sw/runtime/`：XRT 原生 API 主机程序，负责装载 IMEM、写参数、轮询 done/error。
-- `sw/tests/`：vecadd → sgemm 逐个上板验证。
-- 目标机准备：XRT + 4.1 shell + 部署包；确认 `host-mem` 和时钟，先按 200 MHz 跑通。
-
-**验收**：U250 上跑通 sgemm，结果与仿真逐字节一致，并记录实际频率与资源占用。
-
-**限制**：U250 上只有单条 DDR4 通道（16 GB，约 19 GB/s），工作集要压小。
-
-**状态**：P6.1（主机接口）和 P6.2（512-bit AXI + `GMEM_BASE`）已完成：
-
-- `SK_ctrl`/`SK_top`/`SK_afu` 落地，仿真 testbench 改成走 AXI-Lite 主机流程
-  （写 IMEM、写参数、start、轮询 done、扫描口读状态），
-  `make rtl-sim` 33 PASS / 0 SKIP / 0 FAIL（新增 `directed/grid2` 多 block、
-  `directed/gmem_base` 64 位基址、`errors/bad_launch`）。
-- master 改成 512-bit、一次一整行 64 B：上游（coalescer 组 / L1 整行）压成
-  len=0、size=6 的事务，读回来再切片；`GMEM_BASE`（主机写 0x30/0x34）加到核内
-  32 位偏移上——U250 的 BO 地址可能超过 4 GB。M5 的数字按新口径重测过（§12.11）。
-- P6.3：`.xo` 能稳定产出（Vivado `package_xo` 流程，手写 RTL 不能走 `v++ -c`）。
-  布线阶段试了 7 条链接，只有 **150 MHz + SLR2 + DDR[1]** 这条收敛：
-  `build/u250_150/skein.xclbin`（44 MB，时序 WNS +0.012 ns / WHS +0.010 ns @150 MHz）；
-  同样配置在 200 MHz（不钉 SLR / SLR0 / SLR2 / SLR3）全部 "Kernel link failed to
-  complete"。原因见 practice.md §2.4：CU 连 `DDR[0]` 会落在最挤的 SLR0，200 MHz
-  下布线拥堵等级 6 收不住；降到 150 MHz 既松了时序也松了布线。
-- P6.4（上板）**完成**：`build/u250_150/skein.xclbin` 在 U250 上跑通——
-  smoke（寄存器读写 + SHAPE=0x0404）PASS、vecadd n=1024 PASS（20474 cycles /
-  4160 retired）、sgemm64 PASS（1016740 cycles / 696616 retired，4096 个输出全对）。
-  数字和踩坑写在 design.md §12.12、practice.md §2.6/§2.7（DFX-2RP 的 shell 分区
-  编程、BO 的 memory group、CU 独占访问）。
-- `sw/runtime/skein_run.cpp`（XRT 主机程序：寄存器写 IMEM/参数、轮询 done、用和 case
-  一样的生成器比对 vecadd/sgemm64）已在板卡机上编译通过，`build/board/{vecadd,sgemm64}.bin`
-  用 `skein-asm` 从 case 的 kernel 编出。
-- 后备手段：L1 + coalescer 关掉（`SK_L1=0 SK_COALESCE=0`）后核从 33.2K LUT 降到
-  27.4K LUT、BRAM 16→8（`syn/synth_area.tcl` 量的）。这个精简配置在 Verilator 模型上
-  跑完整 case 集也是 33 PASS / 0 SKIP / 0 FAIL，所以可以作为上板的后备 `.xo`
-  （`syn/u250/build_xo_lean.sh`），只是访存慢。
-- 编译与上板环境已验过：v++ 2022.1 + U250 平台；XRT 2.21.75 + shell 4.1 + Ready。
-
-## P7 — 张量单元（可选）
-
-**目标**：探索矩阵乘加速，不改变 SIMT 主流水线。
-
-**交付物**
-
-- 阶段一：内存映射加速器（AXI-Lite 控制 + 独立 DMA），不侵入 SIMT 指令流，可独立验证。
-  包含 8×8 INT8 MAC 阵列（先用 DSP48 推断）和操作数暂存、分片搬运。
-- 阶段二：提升为 warp 级指令 `VMMA`，由 SIMT 核发射。
-
-**验收**：与黄金模型对比，验证 INT8 累加的正确性（含溢出/饱和语义）。
-
----
+可选。先取得优化后的 SIMT 基线，再评估 8×8 INT8 乘加阵列。第一步用 AXI-Lite
+控制、独立 DMA 和片上分块缓冲做独立验证，第二步再考虑 warp 级 `VMMA` 指令。
+验收时定义累加宽度、溢出和饱和规则，用相同数值语义的参考实现检查结果，
+同时报告含搬运的加速比与新增 DSP、片上存储开销。
 
 ## 验证方法
 
-### 三层验证
+**2026-12-13 复测**　从 `9174663` 干净构建，58 个 Rust 测试通过，RTL 对拍
+33 PASS / 0 SKIP / 0 FAIL。`make m5` 三种配置各通过两个基准。评审额外测试
+仍可复现 R1.1 的 77 与 88 差异。
 
-| 层 | 工具 | 速度 | 用途 |
-|---|---|---|---|
-| 黄金模型 | `tools/src/golden.rs` | 毫秒 | 语义正确性的唯一裁判 |
-| RTL 仿真 | Verilator + `tb/`（`make rtl-sim`） | 秒～分钟 | 每次改动后的回归 |
-| 上板 | Vivado + XRT | 小时 | 真实硬件与真实频率 |
+在仓库根目录运行。默认配置的 `make regress` 包含 Rust 格式检查、Clippy、测试、
+RTL lint 和双仿真器对拍。改动 RTL 后先做这层验证，再看实现和板测。
+`make m5`、`make synth` 以及上板步骤单独运行。
 
-任何 RTL 改动都必须在"RTL 仿真 vs 黄金模型"这一层验证过，才允许进入综合或上板。
+```bash
+make regress
+cargo run --quiet --manifest-path tools/Cargo.toml --bin skein-run -- \
+    --case cases/directed/sum.toml --trace
+make wave CASE=cases/directed/sum.toml
+cargo run --quiet --manifest-path tools/Cargo.toml --bin skein-case -- \
+    --rtl-tb build/obj_core/tb_core --axi-latency 20 --stats cases/bench
+make m5
+```
 
-面积/时序扫描用 `make synth`（`syn/synth_core.tcl`）：在 xcu250 上按 `SYN_LANES`
-（默认 `4 8 16`）各综合一遍（`opt_design` 为止，只有综合后的 WNS 估计），
-LUT/FF/DSP/URAM 和 WNS 落在 `build/syn/lanes*/`。它是手动目标，不进 `regress`。
-
-内存层次的对照实验用 `make m5`：同一个 testbench 按 `SK_COALESCE`/`SK_L1` 编出
-base / coal / full 三份模型，跑 `cases/bench/`，把 cycles、IPC、AXI 事务/字节/等待、
-L1 命中率和 LDS replay 写进 `build/m5/report.txt`（AXI 延迟按 DDR4 的 20 拍算）。
-也是手动目标，不进 `regress`；结论抄在 design.md §12.11。
+- `make wave` 生成 `build/sum.fst`。沿着调度、取指、译码、执行和提交追踪同一
+  warp 的 PC，遇到重发时核对 scoreboard 和请求槽。
+- `make m5` 依次运行 base（无合并、无 L1）、coal（仅合并）、full（合并和 L1）。
+  在 R1.9 修复前，检查 `build/m5/report.txt` 是否包含三组完整结果，每组两个基准
+  都通过。分组保存快照可给 `skein-case` 传不同的 `--work-dir`，避免同名结果覆盖。
 
 ### case（双仿真器对拍）
 
-`cases/` 下的 `*.toml` 是唯一的用例输入描述：黄金模型和 RTL testbench 吃同一份，
-`make rtl-sim` 逐个跑，`skein-case` 负责比对并汇总。case 在报告里的名字是它相对
-`cases/` 的路径（`directed/sum`、`kernels/vecadd/warp4`），`program` 之类的路径相对
-case 文件本身解析。
-
-```
-cases/
-  directed/          单条指令或小序列的定向用例（单 warp × 4 lane，RTL 全跑）
-  errors/            错误码：保留编码、非对齐、取指越界（只比 status/trap）
-  kernels/<kernel>/  真 kernel 的用例，按 kernel 分目录（vecadd / matmul / mask）
-  bench/             M5 的对照负载（streaming vecadd、sgemm64），也进回归
-```
+[用例格式](../tools/src/case.rs)由黄金模型和 RTL 共用。小程序放在
+[directed](../cases/directed/)，异常编码和边界放在 [errors](../cases/errors/)，
+完整程序和固定工作量的基准分别见 [kernels](../cases/kernels/) 和 [bench](../cases/bench/)。
+下面的例子来自 [grid2.toml](../cases/directed/grid2.toml)。
 
 ```toml
-program = "sum.s"           # 或 words = [0x3b, 0x3a]（汇编器编不出的编码）
-warpsz = 4                  # 默认 4 = SK_NUM_LANES（RTL 的硬件 warp 大小）
-nwarp = 1                   # 默认 4（黄金模型模拟的机器容量；RTL 是 4）
-block_dim = 4               # 可选，默认用满容量（nwarp × warpsz）；RTL 按它激活 warp
-grid = 1
-max_steps = 100000          # 可选，黄金模型的步数上限
-max_cycles = 200000         # 可选，RTL 的时钟上限（默认 testbench 的 200000）
+program = "grid2.s"
+warpsz = 4
+nwarp = 4
+block_dim = 4
+grid = 2
 
-[sreg]                      # 主机写的特殊寄存器
-PTR_A = 0x1000
-ARG0 = 4
+[sreg]
+PTR_C = 0x3000
 
-[[init]]                    # 初态：words 或 gen + args 二选一
-space = "gmem"              # gmem / smem，addr 是字节地址
-addr = 0x1000
-gen = "vecadd_a"            # 生成器见 tools/src/case.rs
-args = { n = 4 }
-
-[[check]]                   # 跑完要比对的窗口（RTL vs 黄金模型逐字比）
+[[check]]
 space = "gmem"
 addr = 0x3000
-words = 4
+words = 8
 
-[expect]                    # 可选；语义期望（c[i]=a[i]+b[i]）写在 Rust 测试里
+[expect]
 status = "OK"
-barriers = 1
-max_steps = 20480
 ```
 
-`[expect]` 只放语义和形状上的期望；IPC 这种吞吐指标不写进 case，跑完从报告里看
-（`make rtl-sim` 每行都带 IPC，`--stats` 再展开计数器）。
+| 字段 | 用法 |
+|---|---|
+| `program` 或 `words` | 相对于 TOML 文件的汇编路径，或直接给出 32 位指令字。非法编码用后者 |
+| `warpsz`、`nwarp`、`block_dim`、`grid` | 每 warp 的 lane 数、模型的 warp 容量、每 block 线程数、block 数。默认用满一个 block |
+| `max_steps`、`max_cycles` | 分别限制模型执行步数、RTL 等待周期 |
+| `gmem_base`、`[sreg]` | 设备基址和主机参数。超过 4 GiB 的基址见 [gmem_base](../cases/directed/gmem_base.toml) |
+| `[[init]]` | 按 `space` 和字节地址 `addr` 初始化，给 `words` 数组或 `gen` 与 `args`，见 [sgemm64](../cases/bench/sgemm64/sgemm64.toml) |
+| `[[check]]` | 从指定字节地址开始比对 `words` 个 32 位字 |
+| `[expect]` | 可选的 `status`、`barriers`、`max_steps`。算法结果另在[测试](../tools/tests/)中独立检查 |
 
-- 形状：`skein-case` 先用 `tb_core --print-shape` 问一次核的容量（来自
-  `SK_ctrl` 的 `SHAPE` 寄存器，就是核的 `shape_o`），`warpsz` 对不上、`block_dim`
-  超过一次能激活的线程数、或者 `nwarp` 超过硬件容量的 case 报 SKIP 并注明原因；
-  runner 和 Makefile 里都不写死 lane 数。P6 起 RTL 按 `GRID_DIM` 串行跑多 block，
-  `grid > 1` 的 case 也进回归（`directed/grid2`）。
-- 主机流程在仿真里就验：`tb_core` 不直接驱动核，而是像板上 XRT 一样写 AXI-Lite
-  控制寄存器（写 IMEM、写参数、写 `CTRL.start`、轮询 done），状态和计数器从调试
-  扫描口读——寄存器映射、IMEM 装载、start/done 握手在上板前就被回归覆盖了。
-- `make rtl-sim`：每个 case 先跑黄金模型、再跑 RTL，逐项比 status / pc / `M` / GPR /
-  谓词 / `[[check]]` 窗口，外加 RTL 的 `INST_RETIRED` 和黄金模型的 `steps`、
-  `BARRIERS` 和黄金模型的屏障次数，以及 15 个指令分类的 retired 计数和黄金模型的
-  `op_counts` 逐类对拍。
-- 黄金模型报错（`status != OK`）时只比 status 和 trap（`SK_core` 里"停在哪条 warp
-  的哪个 PC"的寄存器）：出错之后哪些 lane 已经提交、内存写进去多少属于实现行为，
-  不是架构契约（[design.md](design.md) §5.5），逐字节比只会得到假 FAIL。报告里会
-  标出"只比 status/trap"。
-- 最后打印 PASS/SKIP/FAIL 计数和每个 case 的 RTL 周期数、IPC；加 `--stats` 还能看
-  发射 / 提交 / 重发 / 没发射 / LSU 排队，以及 LDS/STS/AXI/L1 的分解（IPC 曲线、
-  "为什么只有 0.6"、事务数都从这里看）。
-- 核容量比 case 大时（4 条 warp 的核跑单 warp 用例），多出来的 warp 必须是"没跑过"
-  的样子（pc = 0、`M` = 完整 mask、GPR/谓词全 0），否则报 FAIL。
-- `make test` 里的 `tests/cases.rs` 不依赖 Verilator：每个 case 都跑一遍黄金模型并检查
-  `[expect]`，保证 case 本身是有效的测试。
-- 调试单个 case：`cargo run --bin skein-run -- --case cases/directed/sum.toml --trace`；
-  RTL 侧 `build/obj_core/tb_core --image … --dump-state state.json` 看状态快照。
-- 看波形：`make wave CASE=cases/directed/sum.toml` 直接跑一个 case 并把 FST 写到
-  `build/sum.fst`（`WAVE=` 改路径）；要手动跑单个 bin，就用 `make tb-trace` 出来的
-  `build/obj_core_trace/tb_core_trace --dump-wave out.fst`。FST 用 GTKWave 打开。
+[对拍程序](../tools/src/bin/skein-case.rs)先检查黄金模型，再根据 `tb_core --print-shape`
+判断硬件容量。不兼容的形状会被跳过，预期 `BAD_LAUNCH` 的非法 `block_dim` 仍送硬件。
+仿真通过 AXI-Lite 写 IMEM 和参数、启动、轮询，再从扫描口读回状态。
 
-### 黄金模型
+- 正常结束时比对 PC、掩码、逐 lane 寄存器和谓词、内存窗口、退休指令、屏障和指令分类。
+  检查未启用的 warp 没有改变。分歧用例另检查重聚后活跃 lane 的集合，模板见
+  [设计说明](design.md) §6。
+- 异常结束时按 §5.5 比对状态和 trap。旧请求能否安全结束、主机接口是否遵守握手、
+  下一次启动是否干净，由 R1 的跨周期测试验证。算法是否漏写由独立参考验证。
 
-- Rust，黄金模型本身只用标准库；命令行用 clap，case 文件用 toml/serde，可断点调试。
-- 状态包括：每 lane 的 GPR、谓词、PC、执行 mask `M`、保存 mask 的 GPR、
-  shared/global 内存和错误码。
-- `--trace` 输出每条指令的执行轨迹；`--dump-state` 输出结束时的完整状态，
-  供 RTL testbench 逐行 diff。
-- ISA 有歧义时以黄金模型为准，然后同步更新 [design.md](design.md)。
+### 周期和板测怎么比较
 
-### mask 序列 / kernel 测试
+`9174663` 默认 4×4、full，仿真读写各加 20 拍等待。板测沿用 [P6 记录](#p6-上板记录)。
 
-分歧的正确性主要落在手写的 mask 序列上：
+| 工作量 | 命令行 `cycles` | 仿真 `perf.cycles` | 板上核内周期 | 板上核内时间 @150 MHz |
+|---|---:|---:|---:|---:|
+| vecadd，1,024 项 | 15,209 | 15,199 | 20,474 | 136.5 µs |
+| sgemm64，4,096 个 int32 输出 | 997,621 | 997,613 | 1,016,740 | 6.78 ms |
 
-- **kernel 测试**：手写 mask 序列 → 黄金模型执行 → 与预期逐 lane 比对。覆盖
-  `IF/ELSE` 的 merge、循环收窄、`continue`、按 lane 的 `break`、以及 vecadd。
-- **模板对照**：kernel 里的序列要和 [design.md](design.md) §6 的模板一致；改模板就
-  同步改 kernel 和测试。
-- **不变式检查**：在每个 merge 点检查 `M` 是否恢复到预期集合；没有 lane 被永久丢失
-  或在 merge 后被意外激活。
+命令行的 `cycles` 包含测试台轮询。上面单独运行 `cases/bench` 后，可以从
+`build/cases/sgemm64/sgemm64/state.json` 读取 `perf.cycles`，它包括核内结束写回，
+也是 IPC 的分母。固定延迟用于对照实验，实际 DDR 延迟以板测为准。
 
-### RTL 仿真
+- **核内时间** = 核内周期 ÷ 实际时钟频率。**有效吞吐** = 正确完成的输出数 ÷ 时间。
+  比较矩阵乘时也可按有效乘加数计。端到端测试另计装载、主机同步和传输。
+- **物理实现**分三步看。`make synth` 运行 [synth_core.tcl](../syn/synth_core.tcl)
+  到 `opt_design`，报告在 `build/syn/lanes*/`。R7 的单独布线包含核内连线延迟。
+  判断板上可运行频率还要看带平台的完整链接时序、实际时钟和正确性测试。
+- **复测记录**写清提交号、工具版本、形状、程序和输入、AXI 延迟或板卡配置、
+  计时范围与报告位置。若更换软件分块策略，保留相同硬件下的前后对照。
 
-- Lint：每次改完 RTL 先跑，抓 latch、位宽不匹配、多驱动。
-- 单元测试：模块级，例如仲裁器、FIFO、mask 单元（小 lane 数可以穷举 mask 组合）。
-- 定向测试：每条指令一个程序，覆盖边界值（0、-1、最大值、移位量等于位宽）。
-- 随机测试：随机但合法的指令流（生成器和黄金模型共用编码定义），两边比对完整状态。
-- Kernel 测试：vecadd / reduce / sgemm 端到端。
+## 历史里程碑
 
-### 自动比对
+下表保留各阶段完成时的交付物和验收结果。技术细节见 [设计说明](design.md)，
+编译环境与上板流程见 [工程手册](practice.md)。
 
-`skein-case`（`make rtl-sim`）逐个跑 `cases/`：黄金模型在进程里跑，RTL 由 testbench
-跑完 dump 出状态快照（每个 warp 的 pc、GPR、谓词、`M`、出错时的 trap + case 声明的
-内存窗口），和黄金模型逐项比。不一致时打印寄存器号/lane/地址、期望值和实际值。
+| 阶段 | 关键提交 | 交付物与验收 |
+|---|---|---|
+| P0 | `6e53388`、`f5e8528` | 冻结 32 位 ISA，完成[汇编器](../tools/src/asm.rs)和黄金模型。手写 mask 序列，汇编器只做编码转换，控制流靠模板和测试检查 |
+| P1 / M1 | `56bd7c0`、`42d88bc`、`4b82d4c` | 单 lane 两级核、共享用例和 Verilator 对拍。0 到 9 求和得到 45，覆盖非法指令和取指越界 |
+| P2 / M2 | `7bd5d30`、`5195f62` | 多 lane 共享 PC 和掩码，逐 lane 写回。扫描 4/8/16 lane 后选 4，单 warp 阶段 10 PASS、4 SKIP |
+| P3 / M3 | `ba58d80`、`db476d3` | 五级流水、轮询调度、scoreboard、屏障和异步访存回写。14 PASS，当时的 vecadd IPC 从单 warp 0.19 提高到四 warp 0.63 |
+| P4 / M4 | `ec55a12`、`b711965` | trap 定位及[控制流用例](../cases/kernels/mask/)。分歧、重聚、循环、SHFL 和 VOTE 逐 lane 对拍，25 PASS |
+| P5 / M5 | `ed4793f` | 按 64 B 行合并、16 KiB 写回 L1、分 bank 共享内存。30 PASS，vecadd 合并后读写事务数各降到 1/4 |
+| P6 / M6 | `e1ca03b` 至 `9174663` | AXI-Lite、512 位 AXI、Vitis 打包与 XRT 主机。33 PASS，U250 完成 smoke 和两项计算验证 |
+| P7 / M7 | 暂缓 | [张量单元](#p7-张量单元)的正确性与加速比 |
 
-### 上板验证
+### P6 上板记录
 
-- 先用小规模输入（例如 sgemm `-n16`）跑通，再放大。
-- 与仿真结果逐字节比对，比对脚本复用黄金模型的 dump 格式。
-- 排查顺序：先确认平台、时钟、host-mem 正常（`xbutil examine`），再确认控制寄存器
-  读写正常（读回 `CTRL` 的 idle 位），最后才怀疑数据通路。
+| 提交 | 改动 | 验证入口 |
+|---|---|---|
+| `e1ca03b` | `SK_ctrl/SK_top/SK_afu` 共用主机路径，多 block 串行启动。AXI 一笔传 64 B，32 位偏移加 64 位 `GMEM_BASE` | `directed/grid2`、`directed/gmem_base`、`errors/bad_launch` |
+| `205a241` | Vivado `package_xo` 生成 `.xo`，Vitis 链接 `.xclbin`，可选择频率和布局 | [打包与链接脚本](../syn/u250/) |
+| `f6c3727` | XRT 分配设备缓冲区，装载程序、启动、读计数器并对照主机参考 | [板测脚本](../sw/tests/board_run.sh)依次跑 smoke、vecadd、sgemm64 |
+| `9174663` | 汇总时序、镜像、板测结果和环境问题 | [设计说明](design.md) §12.12、[工程手册](practice.md) §2 |
 
-### 回归
+历史通过的镜像为 `build/u250_150/skein.xclbin`，CU 在 SLR2，数据口只连接 `DDR[1]`。
+镜像内 `xilinx_u250_gen3x16_xdma_4_1_202210_1` 的 `device_topology` 列出四个
+DDR 通道，其中 `DDR[1]` 对应 SLR1，`DDR[2]` 对应 SLR2。这个映射与链接配置文件
+的注释有出入，R7.2 用完整布线报告核对实际路径。
 
-```bash
-make regress          # lint + 全部测试
-```
-
-每次阶段验收跑一次完整回归。失败的测试留在仓库里，改到变绿为止，不要注释掉。
+完整链接建立余量 +0.012 ns，保持余量 +0.010 ns。`SHAPE=0x0404`，vecadd 和
+sgemm64 分别退休 4,160 和 696,616 条指令，输出全部正确。此前尝试的 200 MHz
+配置未完成链接。后续候选要重新测量，单次独立布线的余量不能代替这组记录。
