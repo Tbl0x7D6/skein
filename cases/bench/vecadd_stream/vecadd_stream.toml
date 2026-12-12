@@ -4,7 +4,8 @@ warpsz = 4
 nwarp = 4
 block_dim = 16
 max_steps = 200000
-max_cycles = 200000
+# base 每项发 2 读 1 写。AXI 额外延迟 80 拍时，仅等待就需 1024 × 3 × 80 拍。
+max_cycles = 300000
 
 [sreg]
 PTR_A = 0x1000
