@@ -512,6 +512,22 @@ fn generate(name: &str, args: &BTreeMap<String, i64>) -> Result<Vec<u32>, String
         usize::try_from(value).map_err(|_| format!("生成器 {name} 的参数 {key} 要是非负整数"))
     };
     match name {
+        "fill" => {
+            let value = u32::try_from(count("value")?)
+                .map_err(|_| "fill 的 value 必须能放进 u32".to_string())?;
+            Ok(vec![value; count("n")?])
+        }
+        // 独立种子、可复现。限在 [-128, 127]，乘累加结果不会碰到输出哨兵。
+        "random_i32" => {
+            let mut state = u32::try_from(count("seed")?)
+                .map_err(|_| "random_i32 的 seed 必须能放进 u32".to_string())?;
+            Ok((0..count("n")?)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((state >> 24) as i32 - 128) as u32
+                })
+                .collect())
+        }
         "vecadd_a" => {
             let n = count("n")?;
             Ok((0..n).map(|i| (i as i32 * 3 + 1) as u32).collect())

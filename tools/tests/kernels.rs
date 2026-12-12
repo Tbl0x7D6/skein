@@ -229,19 +229,39 @@ fn vecadd_stream_matches_reference() {
 
 #[test]
 fn sgemm64_matches_reference() {
-    // M5 的 sgemm：int32 64×64（A 转置进 shared，B 广播），逐元素和 Rust 参考比
+    check_sgemm64("bench/sgemm64/sgemm64");
+}
+
+#[test]
+fn sgemm64_with_eight_threads_writes_every_element() {
+    check_sgemm64("kernels/matmul/sgemm64_bdim8");
+}
+
+fn check_sgemm64(name: &str) {
     const N: usize = 64;
-    let (case, machine) = run_case("bench/sgemm64/sgemm64");
+    const SENTINEL: u32 = 0xcafe_cafe;
+    let (case, machine) = run_case(name);
     assert_eq!(machine.status, Status::Ok);
-    let a: Vec<i32> = gmem(&machine, sreg_of(&case, "PTR_A"), N * N)
+    // 用未执行的输入快照计算 CPU 参考，防止核意外写坏 A/B 时检查也跟着错。
+    let initial = case.machine(false).unwrap();
+    let a: Vec<i32> = gmem(&initial, sreg_of(&case, "PTR_A"), N * N)
         .iter()
         .map(|value| *value as i32)
         .collect();
-    let b: Vec<i32> = gmem(&machine, sreg_of(&case, "PTR_B"), N * N)
+    let b: Vec<i32> = gmem(&initial, sreg_of(&case, "PTR_B"), N * N)
         .iter()
         .map(|value| *value as i32)
         .collect();
     let c = gmem(&machine, sreg_of(&case, "PTR_C"), N * N);
+    assert_eq!(
+        gmem(&initial, sreg_of(&case, "PTR_C"), N * N),
+        vec![SENTINEL; N * N]
+    );
+    assert_eq!(
+        c.iter().filter(|&&v| v == SENTINEL).count(),
+        0,
+        "C 中未写的项数"
+    );
     let expect = matmul_reference_n(N, N, &a, &b);
     for index in 0..N * N {
         assert_eq!(

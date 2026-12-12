@@ -9,8 +9,7 @@
 //! 数据生成器和 tools/src/case.rs 相同，参考值在主机上算，逐位比对。
 //!
 //! 编译（在板卡机上，XRT 头文件在 /usr/include/xrt）：
-//!   g++ -O2 -std=c++17 -Wno-deprecated-declarations skein_run.cpp \
-//!       -o skein_run -lxrt_coreutil -luuid -pthread
+//!   g++ -O2 -std=c++17 -Wno-deprecated-declarations skein_run.cpp -o skein_run -lxrt_coreutil -luuid -pthread
 //! （read_register/write_register 在 XRT 2.21 里标了 deprecated，但仍然是那条
 //!   AXI-Lite 通路；换成 xrt::ip 要另开 user-managed IP，v0.1 不做。）
 //!
@@ -65,11 +64,12 @@ constexpr uint8_t DBG_PERF_RETIRED = 0x32;
 // 直接报 "failed to allocate userptr bo: Operation not permitted"。
 constexpr int ARG_GMEM_BASE = 8;
 
-// BO 里的布局（字节偏移，和 cases/bench/*.toml 一样）
+// BO 里的布局（字节偏移，通过 S_PTR_* 传给程序）
 constexpr uint32_t PTR_A = 0x1000;
 constexpr uint32_t PTR_B = 0x8000;
 constexpr uint32_t PTR_C = 0x10000;
 constexpr uint32_t BO_BYTES = 1u << 20;
+constexpr uint32_t SENTINEL = 0xcafecafeu;  // 两个负载的合法结果都不会取到该值
 
 struct Args {
     std::string xclbin;
@@ -99,10 +99,10 @@ Args parse_args(int argc, char** argv) {
             args.image = next();
         } else if (arg == "--workload") {
             args.workload = next();
-        } else if (arg == "--bdim") {
-            args.block_dim = (uint32_t)std::strtoul(next().c_str(), nullptr, 0);
-        } else if (arg == "--grid") {
-            args.grid = (uint32_t)std::strtoul(next().c_str(), nullptr, 0);
+        } else if (arg == "--bdim" || arg == "--grid") {
+            auto& dim = arg == "--bdim" ? args.block_dim : args.grid;
+            if (!skein::parse_dim(next().c_str(), dim) || dim == 0)
+                die(arg + " 必须是 1 到 65535 的整数");
         } else if (arg == "--smoke") {
             args.smoke = true;
         } else {
@@ -111,6 +111,9 @@ Args parse_args(int argc, char** argv) {
     }
     if (args.xclbin.empty()) die("要给 --xclbin");
     if (!args.smoke && args.image.empty()) die("要给 --image（IMEM 镜像 .bin）");
+    if (!args.smoke && args.workload != "vecadd" && args.workload != "sgemm64")
+        die("不认识的 workload：" + args.workload);
+    if (args.grid != 1) die("内置负载没有按 BID 分工，只支持 --grid 1");
     return args;
 }
 
@@ -214,15 +217,16 @@ uint32_t vecadd_b(uint32_t i) { return (uint32_t)((int32_t)(i * 7u) + 2); }
 uint32_t matmul_a(uint32_t i) { return (uint32_t)((int32_t)(i % 7) - 3); }
 uint32_t matmul_b(uint32_t i) { return (uint32_t)((int32_t)(i % 5) - 2); }
 
-int run_vecadd(Runner& runner, uint32_t block_dim) {
+int run_vecadd(Runner& runner, const Args& args) {
     constexpr uint32_t N = 1024;
     uint32_t* mem = runner.map<uint32_t>();
     for (uint32_t i = 0; i < N; i++) {
         mem[PTR_A / 4 + i] = vecadd_a(i);
         mem[PTR_B / 4 + i] = vecadd_b(i);
+        mem[PTR_C / 4 + i] = SENTINEL;
     }
     runner.sync_to_device();
-    runner.run(1, block_dim, N);
+    runner.run(args.grid, args.block_dim, N);
     runner.sync_from_device();
     int bad = 0;
     for (uint32_t i = 0; i < N; i++) {
@@ -237,15 +241,16 @@ int run_vecadd(Runner& runner, uint32_t block_dim) {
     return bad ? 1 : 0;
 }
 
-int run_sgemm64(Runner& runner, uint32_t block_dim) {
+int run_sgemm64(Runner& runner, const Args& args) {
     constexpr uint32_t N = 64;
     uint32_t* mem = runner.map<uint32_t>();
     for (uint32_t i = 0; i < N * N; i++) {
         mem[PTR_A / 4 + i] = matmul_a(i);
         mem[PTR_B / 4 + i] = matmul_b(i);
+        mem[PTR_C / 4 + i] = SENTINEL;
     }
     runner.sync_to_device();
-    runner.run(1, block_dim, N);
+    runner.run(args.grid, args.block_dim, N);
     runner.sync_from_device();
     int bad = 0;
     for (uint32_t i = 0; i < N; i++) {
@@ -291,12 +296,11 @@ int main(int argc, char** argv) {
         return got == 0xDEADBEEFu ? 0 : 1;
     }
 
+    const auto lanes = shape & 0xffu;
+    const auto warps = (shape >> 8) & 0xffu;
+    if (!lanes || args.block_dim > lanes * warps || args.block_dim % lanes != 0)
+        die("--bdim 需要为 lane 数的整数倍，且不超过 SHAPE 的线程容量");
     runner.load_imem(image);
-    if (args.workload == "vecadd") {
-        return run_vecadd(runner, args.block_dim);
-    }
-    if (args.workload == "sgemm64") {
-        return run_sgemm64(runner, args.block_dim);
-    }
-    die("不认识的 workload：" + args.workload);
+    if (args.workload == "vecadd") return run_vecadd(runner, args);
+    return run_sgemm64(runner, args);
 }

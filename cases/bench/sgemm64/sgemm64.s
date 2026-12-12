@@ -1,6 +1,6 @@
 ; int32 矩阵乘：C = A * B（64×64，行主序）
 ;   A、B 先协作搬进 shared：A 转置成 A_T[k][i]（内层 LDS 的 lane 间连续 -> 无 bank 冲突），
-;   B 原样放。每个线程算 4 行：i = tid + 16*m（m = 0..3）。
+;   B 原样放。每个线程算 i = tid + BLOCK_DIM*m 的行，直到 i >= 64。
 ;   shared 布局（字）：A_T 在 [0, 4096)，B 在 [4096, 8192)，正好 32 KB。
 ;   参数：PTR_A / PTR_B / PTR_C；N = 64。
 ;
@@ -9,8 +9,8 @@
         SREAD   r1, S_PTR_A
         SREAD   r2, S_PTR_B
         SREAD   r3, S_PTR_C
-        SREAD   r4, S_TID               ; 0..15
-        SREAD   r5, S_BLOCK_DIM         ; stride = 16
+        SREAD   r4, S_TID
+        SREAD   r5, S_BLOCK_DIM
         LI      r6, 4096                ; N*N
 
 ; --- 搬 A 并转置：idx = i*64 + k -> A_T[k*64 + i] ---
@@ -59,10 +59,9 @@ b_done:
         MREST   r24
         BAR
 
-; --- 算 C：i = tid + 16*m，每行 64 列 ---
+; --- 算 C：行号按 BLOCK_DIM 递增，每行 64 列 ---
         LI      r6, 64
         MOV     r9, r4
-        LI      r20, 4                  ; 每个线程 4 行
         MSAVE   r25
 row_loop:
         MREST   r25
@@ -96,8 +95,7 @@ k_loop:
         ADDI    r15, r15, -1
         BRNZ    r15, j_loop
         ADD     r9, r9, r5
-        ADDI    r20, r20, -1
-        BRNZ    r20, row_loop
+        JMP     row_loop
 row_done:
         MREST   r24
         EXIT

@@ -23,6 +23,12 @@ addr = 0x6000
 gen = "matmul64_b"
 args = { n = 4096 }
 
+[[init]]
+space = "gmem"
+addr = 0x10000
+gen = "fill"
+args = { n = 4096, value = 0xcafecafe }
+
 [[check]]
 space = "gmem"
 addr = 0x10000
