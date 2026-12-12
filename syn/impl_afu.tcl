@@ -11,8 +11,8 @@ proc usage {file label} {
     return $n
 }
 
-# 选择操作数寄存器的数据脚，包含被 DSP 吸收的输入寄存器，排除时钟使能和复位。
-proc report_operands {} {
+proc report_regfile_paths {} {
+    # 选择操作数寄存器的数据脚，包含被 DSP 吸收的输入寄存器，排除时钟使能和复位。
     set cells [get_cells -hierarchical -filter {IS_SEQUENTIAL && (NAME =~ */idex_r*_q_reg* ||
         NAME =~ */idex_b_q_reg* || REF_NAME == DSP_A_B_DATA || NAME =~ */u_regfile/*_psdsp*)}]
     set pins [get_pins -of_objects $cells -filter {DIRECTION == IN &&
@@ -23,12 +23,21 @@ proc report_operands {} {
     set ram [get_cells -hierarchical -filter {NAME =~ */u_regfile/* && REF_NAME =~ RAMD32*}]
     set data [get_pins -of_objects $ram -filter {DIRECTION == OUT}]
     report_timing -through $data -to $pins -delay_type max -max_paths 5 -file regfile_read.rpt
+
+    # 写入也需要收敛，检查 RAM 的数据、地址、写使能和有效位寄存器。
+    set state [get_cells -hierarchical -filter {NAME =~ */u_regfile/* && IS_SEQUENTIAL}]
+    report_timing -to $state -delay_type max -max_paths 10 -file regfile_write.rpt
 }
 
 proc implement {shape period sources} {
     if {[llength $sources] < 2 || ![regexp {^([1-9][0-9]*)x([1-9][0-9]*)$} $shape -> lanes warps]
         || ![regexp {^[0-9]+(\.[0-9]+)?$} $period] || $period <= 0} {
         error "Usage: impl_afu.tcl -tclargs <lanes>x<warps> <period_ns> <SK_pkg.sv> <sources...>"
+    }
+    # bank 索引和轮询指针靠截位回绕。掩码装入 32 位 GPR，SHAPE 的 warp 数占 8 位。
+    if {$lanes < 2 || $lanes > 32 || ($lanes & ($lanes - 1)) ||
+        $warps < 2 || $warps > 255 || ($warps & ($warps - 1))} {
+        error "Invalid shape $shape: expected powers of two, 2..32 lanes and 2..128 warps"
     }
     set_param general.maxThreads 4
     set src [file dirname [lindex $sources 0]]
@@ -69,7 +78,7 @@ proc implement {shape period sources} {
     set bank [get_cells u_top/u_core/u_regfile]
     if {[llength $bank] != 1} { error "Expected one SK_regfile instance" }
     report_utilization -cells $bank -file regfile_util.rpt
-    report_operands
+    report_regfile_paths
 
     set summary "SK_afu $part $shape $period ns Vivado [version -short]"
     foreach {scope rpt} {AFU route_util.rpt RF regfile_util.rpt} {
