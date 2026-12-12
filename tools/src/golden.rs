@@ -208,6 +208,12 @@ impl Machine {
     }
 
     pub fn run(&mut self) -> Status {
+        // 每次调用对应主机的一次 launch。状态和计数器按 launch 清零，内存保留。
+        self.status = Status::Ok;
+        self.steps = 0;
+        self.barriers = 0;
+        self.counts.fill(0);
+        self.limit_hit = false;
         self.cur_wid = None;
         self.fault = None;
         if let Some(status) = self.launch_error() {

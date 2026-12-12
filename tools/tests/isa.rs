@@ -834,6 +834,25 @@ fn error_pc_out_of_range() {
 }
 
 #[test]
+fn consecutive_launches_clear_fault_and_counters_but_keep_memory() {
+    let mut m = Machine::new(vec![0x62, 0x3a, 0x3b, 0x0400_003a], one_warp());
+    m.write_word(Space::Gmem, 0, 77);
+    m.write_word(Space::Gmem, 64, 88);
+    assert_eq!(m.run(), Status::BadInsn);
+    assert_eq!(m.fault, Some((0, 3)));
+
+    m.imem = asm::assemble("LDG r1, [r0+64]\nBAR\nEXIT").unwrap().words;
+    for _ in 0..2 {
+        assert_eq!(m.run(), Status::Ok);
+        assert_eq!(m.fault, None);
+        assert_eq!(m.steps, 3);
+        assert_eq!(m.barriers, 1);
+        assert_eq!(m.op_counts().map(|(_, n)| n).sum::<u64>(), 3);
+        assert_eq!(gprs(&m, 1, 0), [88; 4]);
+    }
+}
+
+#[test]
 fn writes_to_r0_are_dropped() {
     // r0 恒为 0：任何写 r0 都被丢弃（RTL 的寄存器堆也这么干），读出来永远是 0
     let m = run("
