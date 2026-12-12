@@ -1,0 +1,101 @@
+# U250 单核独立实现。由 make impl 在每个配置自己的输出目录内运行。
+# -tclargs <lanes>x<warps> <period_ns> <SK_pkg.sv> <sources...>
+
+proc usage {file label} {
+    set fd [open $file r]
+    set content [read $fd]
+    close $fd
+    if {![regexp "$label\\*?\\s*\\|\\s*(\\d+)" $content -> n]} {
+        error "Missing $label in $file"
+    }
+    return $n
+}
+
+# 选择操作数寄存器的数据脚，包含被 DSP 吸收的输入寄存器，排除时钟使能和复位。
+proc report_operands {} {
+    set cells [get_cells -hierarchical -filter {IS_SEQUENTIAL && (NAME =~ */idex_r*_q_reg* ||
+        NAME =~ */idex_b_q_reg* || REF_NAME == DSP_A_B_DATA || NAME =~ */u_regfile/*_psdsp*)}]
+    set pins [get_pins -of_objects $cells -filter {DIRECTION == IN &&
+        (REF_PIN_NAME == D || REF_PIN_NAME =~ A* || REF_PIN_NAME =~ B*)}]
+    report_timing -to $pins -delay_type max -max_paths 10 -file operands.rpt
+
+    # 包含译码、有效位和选择器的路径可能比 RAM 数据本身慢，两者分开看。
+    set ram [get_cells -hierarchical -filter {NAME =~ */u_regfile/* && REF_NAME =~ RAMD32*}]
+    set data [get_pins -of_objects $ram -filter {DIRECTION == OUT}]
+    report_timing -through $data -to $pins -delay_type max -max_paths 5 -file regfile_read.rpt
+}
+
+proc implement {shape period sources} {
+    if {[llength $sources] < 2 || ![regexp {^([1-9][0-9]*)x([1-9][0-9]*)$} $shape -> lanes warps]
+        || ![regexp {^[0-9]+(\.[0-9]+)?$} $period] || $period <= 0} {
+        error "Usage: impl_afu.tcl -tclargs <lanes>x<warps> <period_ns> <SK_pkg.sv> <sources...>"
+    }
+    set_param general.maxThreads 4
+    set src [file dirname [lindex $sources 0]]
+    set part xcu250-figd2104-2L-e
+    file delete summary.txt
+
+    # 保持与 SK_afu 的评审实验相同的顶层、时钟施加时点和实现步骤。
+    set defs [open defines.sv w]
+    puts $defs "`define SK_NUM_LANES $lanes"
+    puts $defs "`define SK_NUM_WARPS $warps"
+    close $defs
+    set xdc [open timing.xdc w]
+    puts $xdc "create_clock -period $period -name aclk \[get_ports ap_clk\]"
+    close $xdc
+
+    read_verilog -sv defines.sv $sources
+    read_xdc timing.xdc
+    synth_design -top SK_afu -part $part -mode out_of_context -flatten_hierarchy rebuilt -include_dirs $src
+    opt_design
+    report_utilization -hierarchical -file opt_hier.rpt
+    report_timing_summary -max_paths 5 -file opt_timing.rpt
+    place_design
+    report_timing_summary -max_paths 5 -file place_timing.rpt
+    route_design
+    report_route_status -file route_status.rpt
+    if {![report_route_status -boolean_check ROUTED_FULLY] ||
+         [report_route_status -boolean_check ERRORS_IN_ROUTES]} {
+        error "Incomplete routing, see route_status.rpt"
+    }
+    write_checkpoint -force route.dcp
+    report_timing_summary -delay_type min_max -max_paths 10 -file route_timing.rpt
+    report_utilization -hierarchical -file route_hier.rpt
+    report_utilization -file route_util.rpt
+    report_ram_utilization -include_lutram -file ram.rpt
+    report_design_analysis -congestion -file congestion.rpt
+
+    # 分开记录寄存器堆和整个 AFU。L1 自带 LUTRAM，仅看全核无法证明寄存器堆的推断。
+    set bank [get_cells u_top/u_core/u_regfile]
+    if {[llength $bank] != 1} { error "Expected one SK_regfile instance" }
+    report_utilization -cells $bank -file regfile_util.rpt
+    report_operands
+
+    set summary "SK_afu $part $shape $period ns Vivado [version -short]"
+    foreach {scope rpt} {AFU route_util.rpt RF regfile_util.rpt} {
+        append summary "\n  $scope"
+        foreach {key label} {LUT {CLB LUTs} LUTRAM {LUT as Distributed RAM} FF {Register as Flip Flop}
+                             RAMB36 RAMB36/FIFO RAMB18 RAMB18 URAM URAM DSP DSPs} {
+            set n [usage $rpt $label]
+            if {$scope eq "RF" && $key eq "LUTRAM" && $n == 0} {
+                error "No distributed RAM inferred for SK_regfile"
+            }
+            append summary " $key=$n"
+        }
+    }
+    foreach {delay key} {max WNS min WHS} {
+        set path [get_timing_paths -delay_type $delay -max_paths 1]
+        set slack [get_property SLACK $path]
+        if {![string is double -strict $slack]} { error "Invalid $key" }
+        append summary "\n  $key=$slack ns [expr {$slack < 0 ? "VIOLATED" : "MET"}]"
+        append summary " [get_property STARTPOINT_PIN $path] -> [get_property ENDPOINT_PIN $path]"
+    }
+    set fd [open summary.txt w]
+    puts $fd $summary
+    close $fd
+    puts $summary
+}
+
+lassign $argv shape period
+implement $shape $period [lrange $argv 2 end]
+exit 0

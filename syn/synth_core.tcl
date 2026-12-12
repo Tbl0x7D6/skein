@@ -2,9 +2,8 @@
 # 和 200 MHz 约束下的 WNS，用来决定 `SK_NUM_LANES`（见 docs/plan.md 的 P2、
 # docs/design.md §12.6）。
 #
-# 只做到 `opt_design`：面积是综合后的准确值，WNS 是综合后的估计（没布局布线）。
-# 作为"能不能收敛"的下界够用——综合后都不收敛，实现完只会更差；真实的 Fmax 等
-# P3 拆完流水线之后在实现流程里量。
+# 只做到 `opt_design`。资源和 WNS 都可能在布局布线后变化。
+# 用 `make impl` 单独实现带控制器的 SK_afu，比较布线后的路径和余量。
 #
 # 用法：vivado -mode batch -source syn/synth_core.tcl -tclargs <lanes> <out_dir>
 # 或者直接 `make synth`（默认扫 4 / 8 / 16，报告落在 build/syn/lanes*/）。

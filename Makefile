@@ -6,6 +6,10 @@ ARGS   ?=
 K      ?=
 VIVADO ?= $(firstword $(wildcard /tools/Xilinx/Vivado/*/bin/vivado) vivado)
 SYN_LANES ?= 4 8 16
+IMPL_SHAPES ?= 4x4
+IMPL_PERIOD ?= 5.000
+IMPL_DIR := $(BUILD)/impl/$(IMPL_PERIOD)ns
+IMPL_JOBS := $(addprefix impl-,$(IMPL_SHAPES))
 KERNEL := $(basename $(notdir $(SRC)))
 RTL_SRCS := rtl/SK_pkg.sv $(wildcard rtl/lib/*.sv rtl/core/*.sv rtl/mem/*.sv rtl/sched/*.sv rtl/perf/*.sv rtl/top/*.sv)
 RTL_HEADERS := $(wildcard rtl/*.vh)
@@ -24,7 +28,7 @@ CASES    ?= cases
 CASE     ?=
 WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
-.PHONY: help asm sim test lint rtl-lint rtl-sim regfile protocol shapes build-check tb-trace wave synth m5 m5-prepare regress clean
+.PHONY: help asm sim test lint rtl-lint rtl-sim regfile protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare regress clean
 
 help:
 	@echo "make asm [SRC=...]   汇编 kernel 到 $(BUILD)/<kernel>.bin"
@@ -38,7 +42,8 @@ help:
 	@echo "make shapes          按 SHAPE 扫描所有线程，逐寄存器对拍 4×4、4×8、8×4"
 	@echo "make tb-trace        编译带 FST 波形的模型：tb_core_trace --dump-wave <file.fst>"
 	@echo "make wave            跑单个 case 并存波形：make wave CASE=cases/directed/sum.toml"
-	@echo "make synth           按 lane 数扫综合/实现（SYN_LANES=\"4 8 16\"），报告在 $(BUILD)/syn/"
+	@echo "make synth           SK_core 按 lane 数扫综合（SYN_LANES=\"4 8 16\"），报告在 $(BUILD)/syn/"
+	@echo "make impl            U250 SK_afu 独立布局布线，IMPL_SHAPES=\"$(IMPL_SHAPES)\" IMPL_PERIOD=$(IMPL_PERIOD) ns"
 	@echo "make m5              跑 M5 对照（base/coal/full 三种配置），报告在 $(BUILD)/m5/report.txt"
 	@echo "make build-check     检查构建依赖、失败退出码和打包脚本，无需 Vivado"
 	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + protocol + shapes + build-check"
@@ -98,6 +103,16 @@ $(BUILD)/obj_regfile/tb_regfile: rtl/core/SK_regfile.sv tb/tb_regfile.sv Makefil
 
 regfile: $(BUILD)/obj_regfile/tb_regfile
 	$< +verilator+rand+reset+2 +verilator+seed+42
+
+# 各形状在各自的目录里运行 Vivado，允许并行布局布线。
+$(IMPL_JOBS): impl-%: syn/impl_afu.tcl
+	@mkdir -p $(IMPL_DIR)/$*
+	cd $(IMPL_DIR)/$* && $(VIVADO) -mode batch -nojournal -source $(abspath $<) \
+	    -tclargs $* $(IMPL_PERIOD) $(abspath $(RTL_SRCS))
+
+impl: $(IMPL_JOBS)
+	@test -n "$(strip $(IMPL_SHAPES))" || { echo "IMPL_SHAPES 不能为空"; exit 1; }
+	@cat $(foreach shape,$(IMPL_SHAPES),$(IMPL_DIR)/$(shape)/summary.txt)
 
 # 手动跑一个 case 并 dump 波形：make wave CASE=cases/directed/sum.toml [WAVE=build/sum.fst]
 wave: $(RTL_TB_TRACE)

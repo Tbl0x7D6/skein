@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 不需要 Vivado 或板卡。替身只覆盖打包与链接脚本的文件操作和外部命令退出码。
+# 不需要 Vivado 或板卡。用替身检查独立实现、打包和链接的命令行、输入文件与退出码。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
@@ -32,6 +32,17 @@ from pathlib import Path
 import sys
 import zipfile
 
+if any(p.endswith("/impl_afu.tcl") for p in sys.argv):
+    shape, period, *sources = sys.argv[sys.argv.index("-tclargs") + 1:]
+    out = Path.cwd()
+    root = Path(sources[0]).parents[1]
+    assert out == root / "build" / "impl" / f"{period}ns" / shape
+    expected = root / "rtl/core" / "SK_regfile.sv"
+    assert [Path(s) for s in sources if s.endswith("/SK_regfile.sv")] == [expected]
+    assert all(Path(s).is_file() for s in sources)
+    Path("summary.txt").write_text(f"{shape} {period}\n")
+    sys.exit(0)
+
 rtl = Path(sys.argv[-2]) / "rtl"
 if (rtl / "rtl").exists():
     sys.exit("重复打包嵌套了 rtl/rtl")
@@ -50,6 +61,15 @@ cp "${!#}" actual-input.xo
 exit "${LINK_RC:-0}"
 SH
 chmod +x bin/vivado bin/v++
+# 多种形状各自生成报告。已有旧报告也不能掩盖实现失败。
+make -j2 impl VIVADO=vivado IMPL_SHAPES="4x8 8x4" IMPL_PERIOD=6.667 >impl.log
+grep -Fx '4x8 6.667' impl.log >/dev/null
+grep -Fx '8x4 6.667' impl.log >/dev/null
+if make impl VIVADO=false IMPL_SHAPES=4x8 IMPL_PERIOD=6.667 >impl.log 2>&1; then
+    echo '漏报实现失败'
+    exit 1
+fi
+
 export FOREGROUND=1 XILINX_XRT=unused
 syn/u250/build_xo_lean.sh >lean.log
 syn/u250/build_xo_lean.sh >>lean.log
