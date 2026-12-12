@@ -46,6 +46,7 @@ module SK_core #(
     // IMEM 装载口
     input  logic                              imem_we_i,
     input  logic [$clog2(IMEM_DEPTH)-1:0]     imem_addr_i,
+    input  logic [15:0]                       imem_words_i,
     input  logic [31:0]                       imem_wdata_i,
     // shared memory 主机口（testbench 装初态 / 读快照；P6 可以 tie 掉）
     input  logic                              smem_ld_we_i,
@@ -115,7 +116,7 @@ module SK_core #(
     // 出错停机时停在哪（错误路径的契约，docs/design.md §5.5）：正常结束 valid 为 0
     logic              trap_valid_q;
     logic [WARP_W-1:0] trap_wid_q;
-    logic [15:0]       trap_pc_q;
+    logic [31:0]       trap_pc_q;                 // 保留越界分支的完整目标
 
     // 启动参数：blockDim 是主机给的（P6 走 AXI-Lite），这里只做范围检查
     logic [31:0]       block_dim;
@@ -199,6 +200,7 @@ module SK_core #(
     SK_imem #(.DEPTH(IMEM_DEPTH)) u_imem (
         .clk       (clk),
         .pc_i      (f1_pc_q),
+        .words_i   (imem_words_i),
         .insn_o    (insn_f),
         .pc_oob_o  (pc_oob_f),
         .ld_we_i   (imem_we_i),
@@ -330,13 +332,14 @@ module SK_core #(
     logic [31:0]                vote_val, mask_value;
     logic [NUM_LANES-1:0]       mask_m;
     logic                       mask_rd_we, mask_m_we;
-    logic [15:0]                br_target;
-    logic                       br_taken;
+    logic [31:0]                br_target;
+    logic                       br_taken, br_oob;
     logic [NUM_LANES-1:0][31:0] x_data;
     logic [NUM_LANES-1:0]       x_we, x_pred_we, x_pred_val, x_mask, x_m;
-    logic [NUM_LANES-1:0][31:0] x_addr, x_wdata;
+    logic [NUM_LANES-1:0][32:0] x_addr;
+    logic [NUM_LANES-1:0][31:0] x_wdata;
     logic                       x_warp_we, x_m_we, x_push, x_bar, x_exit;
-    logic [15:0]                x_npc;
+    logic [31:0]                x_npc;
     logic [3:0]                 x_fault;
     sk_class_e                  x_class;
 
@@ -392,7 +395,9 @@ module SK_core #(
         .m_we_o  (mask_m_we)
     );
 
-    assign br_target = idex_pc_q + 16'd1 + idex_ctrl_q.off[15:0];
+    // off 是已符号扩展的 21/26 位偏移。按 32 位计算，负目标按无符号比较也越界。
+    assign br_target = 32'(idex_pc_q) + 32'd1 + idex_ctrl_q.off;
+    assign br_oob = br_target >= 32'(imem_words_i);
 
     always_comb begin
         br_taken = 1'b0;
@@ -474,10 +479,11 @@ module SK_core #(
         x_mask     = '0;
         x_bar      = 1'b0;
         x_exit     = 1'b0;
-        x_npc      = idex_pc_q + 16'd1;
+        x_npc      = 32'(idex_pc_q) + 32'd1;
         x_fault    = SK_STATUS_OK;
         for (int lane = 0; lane < NUM_LANES; lane++) begin
-            x_addr[lane]  = idex_ra_q[lane] + idex_ctrl_q.imm;
+            // 无符号基址 + 有符号偏移。第 33 位保留上溢或下溢，LSU 预检查后再缩位。
+            x_addr[lane]  = {1'b0, idex_ra_q[lane]} + {idex_ctrl_q.imm[31], idex_ctrl_q.imm};
             x_wdata[lane] = idex_rc_q[lane];
         end
 
@@ -530,6 +536,7 @@ module SK_core #(
                 SK_OP_BRZ, SK_OP_BRNZ, SK_OP_JMP: begin
                     if (br_taken) begin
                         x_npc = br_target;
+                        if (br_oob) x_fault = SK_STATUS_PC_OOB;
                     end
                 end
                 SK_OP_SREAD: begin
@@ -577,7 +584,7 @@ module SK_core #(
     logic [NUM_LANES-1:0][31:0]         exwb_data_q;
     logic [NUM_LANES-1:0]               exwb_we_q, exwb_pred_we_q, exwb_pred_val_q, exwb_m_q;
     logic                               exwb_warp_we_q, exwb_m_we_q, exwb_bar_q, exwb_exit_q;
-    logic [15:0]                        exwb_npc_q;
+    logic [31:0]                        exwb_npc_q;
     logic [3:0]                         exwb_fault_q;
     logic [3:0]                         exwb_class_q;
     logic                               exwb_class_ok_q;
@@ -943,10 +950,10 @@ module SK_core #(
                         trap_valid_q <= 1'b1;
                         if (mem_fault) begin
                             trap_wid_q <= lsu_fault_wid;
-                            trap_pc_q  <= lsu_fault_pc + 16'd1;
+                            trap_pc_q  <= 32'(lsu_fault_pc) + 32'd1;
                         end else if (fetch_oob) begin
                             trap_wid_q <= ifid_wid_q;
-                            trap_pc_q  <= ifid_pc_q;
+                            trap_pc_q  <= 32'(ifid_pc_q);
                         end else begin
                             trap_wid_q <= exwb_wid_q;
                             trap_pc_q  <= exwb_npc_q;
@@ -1023,8 +1030,8 @@ module SK_core #(
                                 pc_q[warp] <= pc_q[warp] + 16'd1;      // 发射：顺序取下一条
                             end
                             // 分支在 S4 解析（这条 warp 还在流水里，不会同时发射或重发）
-                            if (idex_valid_q && br_taken && (idex_wid_q == WARP_W'(warp))) begin
-                                pc_q[warp] <= br_target;
+                            if (idex_valid_q && br_taken && !br_oob && (idex_wid_q == WARP_W'(warp))) begin
+                                pc_q[warp] <= br_target[15:0];
                             end
                         end
 
@@ -1106,7 +1113,7 @@ module SK_core #(
             8'h28:   dbg_data_o = {29'd0, idex_valid_q, idex_wid_q};
             8'h29:   dbg_data_o = {31'd0, trap_valid_q};
             8'h2A:   dbg_data_o = {30'd0, trap_wid_q};
-            8'h2B:   dbg_data_o = {16'd0, trap_pc_q};
+            8'h2B:   dbg_data_o = trap_pc_q;
             8'h2C:   dbg_data_o = {30'd0, l1_flush_busy, (state_q == S_FLUSH)};
             default: dbg_data_o = ((dbg_addr_i >= 8'h30) && (dbg_addr_i <= 8'h52)) ? perf_data
                                  : ((dbg_addr_i < 8'd32) ? gpr_dbg : 32'd0);

@@ -1,0 +1,7 @@
+# ADDI 的 pred=9 属于保留编码
+words = [0x00090050, 0x0400003a]
+nwarp = 1
+block_dim = 4
+
+[expect]
+status = "BAD_INSN"

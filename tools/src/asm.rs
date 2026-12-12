@@ -55,6 +55,12 @@ pub fn assemble(src: &str) -> Result<Output, AsmError> {
         }
         if !rest.is_empty() {
             push_line(rest, line, &mut program)?;
+            if program.len() > IMEM_WORDS {
+                return Err(AsmError::new(
+                    line,
+                    format!("镜像超过 IMEM 容量 {IMEM_WORDS} 字"),
+                ));
+            }
         }
     }
 

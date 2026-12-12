@@ -19,6 +19,7 @@ module SK_ctrl #(
     parameter int NUM_WARPS = `SK_NUM_WARPS,
     parameter int WARP_W    = (NUM_WARPS > 1) ? $clog2(NUM_WARPS) : 1,
     parameter int LANE_W    = (NUM_LANES > 1) ? $clog2(NUM_LANES) : 1,
+    parameter int IMEM_DEPTH = (`SK_IMEM_KB * 1024) / 4,
     parameter int ADDR_W    = 12
 ) (
     input  logic              clk,
@@ -46,7 +47,8 @@ module SK_ctrl #(
     output logic              start_o,          // 一拍脉冲
     output logic              perf_clear_o,     // 一次 launch 的第一拍（清性能计数器）
     output logic              imem_we_o,
-    output logic [11:0]       imem_addr_o,
+    output logic [$clog2(IMEM_DEPTH)-1:0] imem_addr_o,
+    output logic [15:0]       imem_words_o,
     output logic [31:0]       imem_wdata_o,
     output logic [7:0]        dbg_addr_o,
     output logic [WARP_W-1:0] dbg_wid_o,
@@ -89,11 +91,12 @@ module SK_ctrl #(
     typedef enum logic [1:0] {W_IDLE, W_DATA, W_RESP} wstate_e;
     wstate_e           wstate_q;
     logic [ADDR_W-1:0] waddr_q;
+    logic              write_error_q, imem_invalid;
 
     assign s_awready = (wstate_q == W_IDLE);
     assign s_wready  = (wstate_q == W_DATA);
     assign s_bvalid  = (wstate_q == W_RESP);
-    assign s_bresp   = 2'b00;      // OKAY
+    assign s_bresp   = write_error_q ? 2'b10 : 2'b00;
 
     logic w_hs;
     assign w_hs = s_wvalid && s_wready;
@@ -102,6 +105,7 @@ module SK_ctrl #(
         if (!aresetn) begin
             wstate_q <= W_IDLE;
             waddr_q  <= '0;
+            write_error_q <= 1'b0;
         end else begin
             unique case (wstate_q)
                 W_IDLE: begin
@@ -111,7 +115,10 @@ module SK_ctrl #(
                     end
                 end
                 W_DATA: begin
-                    if (s_wvalid) wstate_q <= W_RESP;
+                    if (s_wvalid) begin
+                        wstate_q <= W_RESP;
+                        write_error_q <= imem_invalid;
+                    end
                 end
                 default: begin                        // W_RESP
                     if (s_bready) wstate_q <= W_IDLE;
@@ -153,7 +160,8 @@ module SK_ctrl #(
     logic [15:0] grid_dim_q, block_dim_q;
     logic [31:0] ptr_q [3], arg_q [3];
     logic [31:0] base_lo_q, base_hi_q;
-    logic [11:0] imem_addr_q;
+    logic [31:0] imem_addr_q;
+    logic [15:0] imem_words_q;
     logic [31:0] imem_wdata_q;
     logic [31:0] gie_q, ier_q;
     logic [7:0]  dbg_addr_q;
@@ -174,6 +182,11 @@ module SK_ctrl #(
     logic        done_q;
     logic [3:0]  status_q;
 
+    // 装载从第 0 字开始，顺序追加。拒绝跳过未写区、越界和运行中写入。
+    // 先检查完整字地址再截位，避免第 4097 字覆盖第 0 字。
+    assign imem_invalid = imem_we_now && ((lstate_q != L_IDLE)
+                       || (imem_addr_q >= IMEM_DEPTH) || (imem_addr_q > 32'(imem_words_q)));
+
     always_ff @(posedge clk) begin
         if (!aresetn) begin
             lstate_q     <= L_IDLE;
@@ -185,6 +198,7 @@ module SK_ctrl #(
             base_lo_q    <= '0;
             base_hi_q    <= '0;
             imem_addr_q  <= '0;
+            imem_words_q <= '0;
             imem_wdata_q <= '0;
             gie_q        <= '0;
             ier_q        <= '0;
@@ -209,12 +223,17 @@ module SK_ctrl #(
                     A_ARG2:      arg_q[2]     <= (s_wdata & wmask) | (arg_q[2] & ~wmask);
                     A_BASE_LO:   base_lo_q    <= (s_wdata & wmask) | (base_lo_q & ~wmask);
                     A_BASE_HI:   base_hi_q    <= (s_wdata & wmask) | (base_hi_q & ~wmask);
-                    A_IMEM_ADDR: imem_addr_q  <= (s_wdata[11:0] & wmask[11:0]) | (imem_addr_q & ~wmask[11:0]);
+                    A_IMEM_ADDR: imem_addr_q  <= (s_wdata & wmask) | (imem_addr_q & ~wmask);
                     A_IMEM_DATA: imem_wdata_q <= (s_wdata & wmask) | (imem_wdata_q & ~wmask);
                     A_DBG_ADDR:  if (s_wstrb[0]) dbg_addr_q <= s_wdata[7:0];
                     A_DBG_SEL:   dbg_sel_q    <= (s_wdata & wmask) | (dbg_sel_q & ~wmask);
                     default: ;
                 endcase
+            end
+
+            if (imem_we_o) begin
+                if (imem_addr_q == 0) imem_words_q <= 16'd1;
+                else if (imem_addr_q == 32'(imem_words_q)) imem_words_q <= imem_words_q + 16'd1;
             end
 
             if (launch_now && (lstate_q == L_IDLE)) begin
@@ -248,8 +267,9 @@ module SK_ctrl #(
 
     assign start_o        = (lstate_q == L_LAUNCH);
     assign perf_clear_o   = (lstate_q == L_LAUNCH) && (bid_q == 16'd0);
-    assign imem_we_o      = imem_we_now;
-    assign imem_addr_o    = imem_addr_q;
+    assign imem_we_o      = imem_we_now && !imem_invalid;
+    assign imem_addr_o    = imem_addr_q[$clog2(IMEM_DEPTH)-1:0];
+    assign imem_words_o   = imem_words_q;
     assign imem_wdata_o   = imem_wdata_q;
     assign dbg_addr_o = dbg_addr_q;
     assign dbg_lane_o = dbg_sel_q[LANE_W-1:0];

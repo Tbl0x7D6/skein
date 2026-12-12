@@ -197,7 +197,10 @@ impl Machine {
     fn launch_error(&self) -> Option<Status> {
         let capacity = self.nwarp * self.warpsz;
         let bad = self.warpsz == 0
+            || self.warpsz > 32
+            || self.imem.len() > IMEM_WORDS
             || self.grid == 0
+            || self.grid > u16::MAX as u32
             || self.block_dim == 0
             || self.block_dim > capacity
             || self.block_dim % self.warpsz != 0;
@@ -357,6 +360,9 @@ impl Machine {
     }
 
     fn execute(&mut self, wid: usize, pc: usize, insn: &Insn) {
+        if insn.has_reserved_fields() {
+            return self.fail(Status::BadInsn);
+        }
         match insn.op {
             OP_RALU => {
                 let Some(op) = Ralu::from_code(insn.func) else {
@@ -441,15 +447,20 @@ impl Machine {
                 }
             }
             OP_MASK => self.mask_op(wid, pc, insn),
-            OP_BRZ | OP_BRNZ => {
-                let zero = self.warps[wid].gpr[0][insn.rs() as usize] == 0;
-                let taken = if insn.op == OP_BRZ { zero } else { !zero };
+            OP_BRZ | OP_BRNZ | OP_JMP => {
+                let taken = match insn.op {
+                    OP_BRZ => self.warps[wid].gpr[0][insn.rs() as usize] == 0,
+                    OP_BRNZ => self.warps[wid].gpr[0][insn.rs() as usize] != 0,
+                    _ => true,
+                };
                 if taken {
-                    self.warps[wid].pc = (pc as i64 + 1 + insn.off_signed() as i64) as usize;
+                    // 有效 PC 不超过 4095，偏移最多 26 位。扫描口用 32 位补码报告负目标。
+                    let target = (pc as i32 + 1 + insn.off_signed()) as u32;
+                    self.warps[wid].pc = target as usize;
+                    if target as usize >= self.imem.len() {
+                        self.fail(Status::PcOob);
+                    }
                 }
-            }
-            OP_JMP => {
-                self.warps[wid].pc = (pc as i64 + 1 + insn.off_signed() as i64) as usize;
             }
             OP_SREAD => {
                 let Some(sreg) = Sreg::from_code(insn.ra) else {
@@ -526,12 +537,13 @@ impl Machine {
                 self.fail(Status::Unaligned);
                 return None;
             }
-            let addr = addr as usize;
-            if addr + WORD_BYTES as usize > self.memory(space).len() {
+            if !(0..=u32::MAX as i64).contains(&addr)
+                || addr + WORD_BYTES as i64 > self.memory(space).len() as i64
+            {
                 self.fail(oob_status(space));
                 return None;
             }
-            addrs.push((lane, addr));
+            addrs.push((lane, addr as usize));
         }
         Some(addrs)
     }

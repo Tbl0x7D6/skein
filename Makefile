@@ -62,7 +62,7 @@ rtl-lint:
 	verilator --lint-only -Wall --top-module $(TB_TOP) -Irtl -Itb $(RTL_SRCS) $(TB_SRCS)
 	verilator --lint-only -Wall --top-module SK_afu -Irtl $(RTL_SRCS)
 
-$(RTL_TB): $(RTL_SRCS) $(RTL_HEADERS) $(TB_SRCS) tb/tb_core.cpp Makefile | $(BUILD)
+$(RTL_TB): $(RTL_SRCS) $(RTL_HEADERS) $(TB_SRCS) tb/tb_core.cpp sw/runtime/skein_abi.h Makefile | $(BUILD)
 	verilator --cc --exe --build -j 4 -Wall --top-module $(TB_TOP) -Irtl -Itb \
 	    -Mdir $(BUILD)/obj_core -o tb_core $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp
 
@@ -72,7 +72,7 @@ rtl-sim: $(RTL_TB)
 	    --rtl-tb $(RTL_TB) $(CASES)
 
 # 带波形的模型单独一份；regress 跑的仍然是不带 trace 的轻量版
-$(RTL_TB_TRACE): $(RTL_SRCS) $(RTL_HEADERS) $(TB_SRCS) tb/tb_core.cpp Makefile | $(BUILD)
+$(RTL_TB_TRACE): $(RTL_SRCS) $(RTL_HEADERS) $(TB_SRCS) tb/tb_core.cpp sw/runtime/skein_abi.h Makefile | $(BUILD)
 	verilator --cc --exe --build -j 4 -Wall --top-module $(TB_TOP) -Irtl -Itb \
 	    --trace-fst --trace-structs \
 	    -Mdir $(BUILD)/obj_core_trace -o tb_core_trace $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp

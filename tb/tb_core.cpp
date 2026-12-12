@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "Vtb_top.h"
+#include "../sw/runtime/skein_abi.h"
 #include "verilated.h"
 #if VM_TRACE
 #include "verilated_fst_c.h"
@@ -278,12 +279,15 @@ bool parse_args(int argc, char** argv, Options& opt) {
         } else if (arg == "--max-cycles") {
             if (!need(1)) return false;
             opt.max_cycles = strtol(argv[++i], nullptr, 0);
-        } else if (arg == "--bdim") {
+        } else if (arg == "--bdim" || arg == "--grid") {
             if (!need(1)) return false;
-            opt.bdim = strtol(argv[++i], nullptr, 0);
-        } else if (arg == "--grid") {
-            if (!need(1)) return false;
-            opt.grid = strtol(argv[++i], nullptr, 0);
+            uint32_t value;
+            if (!skein::parse_dim(argv[++i], value)) {
+                std::cerr << arg << " 需要 0 到 65535 的整数\n";
+                return false;
+            }
+            if (arg == "--bdim") opt.bdim = value;
+            else opt.grid = value;
         } else if (arg == "--nwarp") {
             if (!need(1)) return false;
             opt.nwarp = strtol(argv[++i], nullptr, 0);
@@ -520,6 +524,7 @@ int main(int argc, char** argv) {
         while (!dut->rsp_valid_o) tick();
         if (dut->rsp_error_o) {
             std::cerr << "AXI-Lite 写 0x" << std::hex << addr << " 回了非 OKAY\n";
+            std::exit(1);
         }
         tick();
     };
@@ -532,6 +537,10 @@ int main(int argc, char** argv) {
         tick();
         dut->cmd_valid_i = 0;
         while (!dut->rsp_valid_o) tick();
+        if (dut->rsp_error_o) {
+            std::cerr << "AXI-Lite 读 0x" << std::hex << addr << " 回了非 OKAY\n";
+            std::exit(1);
+        }
         uint32_t value = dut->rsp_rdata_o;
         tick();
         return value;
@@ -563,7 +572,7 @@ int main(int argc, char** argv) {
     uint32_t bdim = opt.bdim >= 0 ? (uint32_t)opt.bdim : shape.max_block_dim;
 
     // 参数走 AXI-Lite 控制寄存器（和板上一样）
-    axil_write(REG_GRID, opt.grid > 0 ? (uint32_t)opt.grid : 1u);
+    axil_write(REG_GRID, static_cast<uint32_t>(opt.grid));
     axil_write(REG_BLOCK_DIM, bdim);
     // 设备地址基址：上板时这里写 BO 的地址（可能 > 4 GB），核里的指针是 32 位偏移
     axil_write(REG_BASE_LO, (uint32_t)(opt.gmem_base & 0xFFFFFFFFull));
@@ -582,6 +591,10 @@ int main(int argc, char** argv) {
 
     std::vector<uint32_t> image;
     if (!load_words(opt.image, image)) {
+        return 2;
+    }
+    if (image.size() > skein::IMEM_WORDS) {
+        std::cerr << opt.image << " 超过 IMEM 容量 " << skein::IMEM_WORDS << " 字\n";
         return 2;
     }
 
@@ -613,7 +626,7 @@ int main(int argc, char** argv) {
     }
     for (const MemWindow& window : opt.windows) {
         uint32_t bytes = window.smem ? SMEM_BYTES : GMEM_BYTES;
-        if (window.addr % 4 != 0 || window.addr / 4 + window.words > bytes / 4) {
+        if (window.addr % 4 != 0 || window.addr > bytes || window.words > (bytes - window.addr) / 4) {
             std::cerr << "比对窗口 0x" << std::hex << window.addr << std::dec
                       << " 越界或者没对齐\n";
             return 2;
@@ -630,7 +643,7 @@ int main(int argc, char** argv) {
     // shared 初态：核的主机口（写当拍生效，tick 一拍）
     for (const auto& [addr, word] : smem_init) {
         dut->smem_ld_we_i = 1;
-        dut->smem_ld_addr_i = (addr & 0x1FFFu) >> 2;
+        dut->smem_ld_addr_i = addr >> 2;
         dut->smem_ld_wdata_i = word;
         tick();
         dut->smem_ld_we_i = 0;
@@ -729,7 +742,7 @@ int main(int argc, char** argv) {
             for (uint32_t offset = 0; offset < window.words; offset++) {
                 uint32_t addr = window.addr + offset * 4;
                 if (window.smem) {
-                    dut->smem_rd_addr_i = (addr & 0x1FFFu) >> 2;
+                    dut->smem_rd_addr_i = addr >> 2;
                     dut->smem_rd_en_i = 1;
                     tick();
                     words.push_back(dut->smem_rd_data_o);

@@ -9,6 +9,7 @@ module SK_imem #(
     input  logic                     clk,
     // 取指
     input  logic [15:0]              pc_i,
+    input  logic [15:0]              words_i,    // 本次镜像的有效字数
     output logic [31:0]              insn_o,
     output logic                     pc_oob_o,
     // 主机装载
@@ -32,7 +33,7 @@ module SK_imem #(
 
     // 和 insn_o 同拍：都是"上一拍的地址"的结果
     always_ff @(posedge clk) begin
-        pc_oob_o <= (32'(pc_i) >= 32'(DEPTH));
+        pc_oob_o <= (pc_i >= words_i) || (32'(pc_i) >= 32'(DEPTH));
     end
 
 endmodule

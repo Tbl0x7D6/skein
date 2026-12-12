@@ -70,7 +70,8 @@ module SK_top (
     logic        start_pulse;
     logic        perf_clear;
     logic        imem_we;
-    logic [11:0] imem_addr;
+    logic [$clog2(`SK_IMEM_KB * 1024 / 4)-1:0] imem_addr;
+    logic [15:0] imem_words;
     logic [31:0] imem_wdata;
     logic [7:0]  dbg_addr;
     logic [1:0]  dbg_wid;
@@ -106,6 +107,7 @@ module SK_top (
         .perf_clear_o   (perf_clear),
         .imem_we_o      (imem_we),
         .imem_addr_o    (imem_addr),
+        .imem_words_o   (imem_words),
         .imem_wdata_o   (imem_wdata),
         .dbg_addr_o     (dbg_addr),
         .dbg_wid_o      (dbg_wid),
@@ -126,6 +128,7 @@ module SK_top (
         .shape_o        (shape),
         .imem_we_i      (imem_we),
         .imem_addr_i    (imem_addr),
+        .imem_words_i   (imem_words),
         .imem_wdata_i   (imem_wdata),
         .gmem_base_i    (gmem_base),
         .smem_ld_we_i   (smem_ld_we),

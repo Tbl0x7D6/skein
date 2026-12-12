@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use skein::case::Case;
 use skein::golden::{Config, Machine};
-use skein::isa::{Sreg, Status, NUM_LANES, NUM_WARPS};
+use skein::isa::{Sreg, Status, IMEM_WORDS, NUM_LANES, NUM_WARPS};
 
 const DEFAULT_GMEM_BYTES: usize = 1 << 20;
 const DEFAULT_SMEM_BYTES: usize = 32 * 1024;
@@ -160,6 +160,10 @@ fn load_image(path: &PathBuf) -> Option<Vec<u32>> {
             path.display(),
             bytes.len()
         );
+        return None;
+    }
+    if bytes.len() / 4 > IMEM_WORDS {
+        eprintln!("{}: 超过 IMEM 容量 {IMEM_WORDS} 字", path.display());
         return None;
     }
     let words = (0..bytes.len() / 4)

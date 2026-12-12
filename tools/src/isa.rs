@@ -19,6 +19,7 @@ pub const NUM_WARPS: usize = 4;
 pub const NUM_GPR: usize = 32;
 pub const NUM_PRED: usize = 8;
 pub const WORD_BYTES: u32 = 4;
+pub const IMEM_WORDS: usize = 4096; // 16 KiB，和 SK_IMEM_KB 一致
 
 /// warp 生成时的完整 mask（低 NUM_LANES 位）。
 pub const fn full_mask() -> u32 {
@@ -361,6 +362,13 @@ pub struct Insn {
 }
 
 impl Insn {
+    /// 先于任何谓词数组访问检查。RI 的高位和 BR/J 的偏移不受这两条约束。
+    pub fn has_reserved_fields(&self) -> bool {
+        let r_or_sr = op_class_bits(self.op) == 0 || matches!(self.op, OP_MASK | OP_SREAD);
+        ((r_or_sr || is_ri_op(self.op)) && self.pred > NUM_PRED as u32)
+            || ((r_or_sr || self.op == OP_SYS) && self.word >> 30 != 0)
+    }
+
     pub fn decode(word: u32) -> Insn {
         let op = word & 0x3F;
         Insn {

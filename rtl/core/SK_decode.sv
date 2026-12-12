@@ -155,8 +155,12 @@ module SK_decode (
         end
         endcase
 
-        // 谓词字段 9..15 保留。BR/J 的这几个位属于偏移，SYS 字段为 0，都不检查
-        if ((cls == CLS_R || ctrl_o.op == SK_OP_SREAD) && pred > PRED_MAX) begin
+        // R、RI、SR 的谓词字段 9..15 保留。BR/J 的相同位属于偏移。
+        if ((cls != CLS_MISC || sub == 4'h8 || sub == 4'h9) && pred > PRED_MAX) begin
+            ctrl_o.op = SK_OP_ILLEGAL;
+        end
+        // R、SR、SYS 的高两位保留，RI 和分支的高位是立即数或偏移。
+        if ((cls == CLS_R || (cls == CLS_MISC && sub[3])) && insn_i[31:30] != 0) begin
             ctrl_o.op = SK_OP_ILLEGAL;
         end
 

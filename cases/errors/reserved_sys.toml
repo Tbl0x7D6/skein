@@ -1,0 +1,7 @@
+# EXIT 的 bit31 置位
+words = [0x8400003a]
+nwarp = 1
+block_dim = 4
+
+[expect]
+status = "BAD_INSN"

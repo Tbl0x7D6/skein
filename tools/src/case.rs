@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::asm;
 use crate::golden::{Config, Machine, Space};
-use crate::isa::{Sreg, Status, NUM_LANES, NUM_WARPS, WORD_BYTES};
+use crate::isa::{Sreg, Status, IMEM_WORDS, NUM_LANES, NUM_WARPS, WORD_BYTES};
 
 /// 黄金模型的默认内存容量（RTL testbench 也按这个来）。
 pub const SMEM_BYTES: usize = 32 * 1024;
@@ -172,6 +172,12 @@ impl Case {
     /// 汇编出来的指令字（`words` 直接给的那些原样返回）。
     pub fn program_words(&self) -> Result<Vec<u32>, String> {
         if let Some(words) = &self.spec.words {
+            if words.len() > IMEM_WORDS {
+                return Err(format!(
+                    "{}: 镜像超过 IMEM 容量 {IMEM_WORDS} 字",
+                    self.path.display()
+                ));
+            }
             return Ok(words.clone());
         }
         let program = self
@@ -234,9 +240,9 @@ impl Case {
                 Space::Smem => SMEM_BYTES,
                 Space::Gmem => GMEM_BYTES,
             };
-            if init.addr as usize + words.len() * WORD_BYTES as usize > capacity {
+            if !fits_window(init.addr, words.len(), capacity) {
                 return Err(format!(
-                    "{}: [[init]] {} 在 0x{:x} 写 {} 个字越界",
+                    "{}: [[init]] {} 在 0x{:x} 写 {} 个字越界或未对齐",
                     self.path.display(),
                     init.space,
                     init.addr,
@@ -412,9 +418,9 @@ impl Case {
                 Space::Smem => SMEM_BYTES,
                 Space::Gmem => GMEM_BYTES,
             };
-            if window.addr as usize + window.words * WORD_BYTES as usize > capacity {
+            if !fits_window(window.addr, window.words, capacity) {
                 return Err(format!(
-                    "{}: [[check]] {} 在 0x{:x} 读 {} 个字越界",
+                    "{}: [[check]] {} 在 0x{:x} 读 {} 个字越界或未对齐",
                     self.path.display(),
                     window.space,
                     window.addr,
@@ -478,6 +484,12 @@ fn collect_case_files(dir: &Path, paths: &mut Vec<PathBuf>) -> Result<(), String
         }
     }
     Ok(())
+}
+
+fn fits_window(addr: u32, words: usize, capacity: usize) -> bool {
+    addr % WORD_BYTES == 0
+        && addr as usize <= capacity
+        && words <= (capacity - addr as usize) / WORD_BYTES as usize
 }
 
 /// 小端写一串 32 位字。

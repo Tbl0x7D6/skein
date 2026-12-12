@@ -22,6 +22,7 @@
 #include <xrt/xrt_bo.h>
 #include <xrt/xrt_device.h>
 #include <xrt/xrt_kernel.h>
+#include "skein_abi.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -119,6 +120,8 @@ std::vector<uint32_t> load_words(const std::string& path) {
     std::vector<char> bytes((std::istreambuf_iterator<char>(file)),
                             std::istreambuf_iterator<char>());
     if (bytes.size() % 4 != 0) die(path + " 不是 4 字节对齐的镜像");
+    if (bytes.empty() || bytes.size() / 4 > skein::IMEM_WORDS)
+        die(path + " 的镜像长度必须在 1 到 " + std::to_string(skein::IMEM_WORDS) + " 字之间");
     std::vector<uint32_t> words;
     for (size_t i = 0; i < bytes.size(); i += 4) {
         uint32_t word = 0;
@@ -268,6 +271,8 @@ int run_sgemm64(Runner& runner, uint32_t block_dim) {
 
 int main(int argc, char** argv) {
     Args args = parse_args(argc, argv);
+    std::vector<uint32_t> image;
+    if (!args.smoke) image = load_words(args.image);
     Runner runner(args);
 
     uint32_t shape = runner.read(REG_SHAPE);
@@ -286,7 +291,7 @@ int main(int argc, char** argv) {
         return got == 0xDEADBEEFu ? 0 : 1;
     }
 
-    runner.load_imem(load_words(args.image));
+    runner.load_imem(image);
     if (args.workload == "vecadd") {
         return run_vecadd(runner, args.block_dim);
     }

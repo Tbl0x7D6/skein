@@ -34,7 +34,7 @@ module SK_lsu #(
     input  logic                            push_global_i,           // is global?
     input  logic [GPR_W-1:0]                push_rd_i,               // write back 的时候返还给 wb_addr_o
     input  logic [15:0]                     push_pc_i,               // 这个只是存下来，出错报给 core trap
-    input  logic [LANES-1:0][31:0]          push_addr_i,
+    input  logic [LANES-1:0][32:0]          push_addr_i,
     input  logic [LANES-1:0][31:0]          push_wdata_i,
     input  logic [LANES-1:0]                push_mask_i,
     // 状态：`busy_o` 是"该 warp 还有没做完的访存"，`done_o` 是"本拍做完了"
@@ -82,7 +82,7 @@ module SK_lsu #(
     logic [WARPS-1:0]                  global_q;
     logic [WARPS-1:0][GPR_W-1:0]       rd_q;
     logic [WARPS-1:0][15:0]            pc_q;
-    logic [WARPS-1:0][LANES-1:0][31:0] addr_q;
+    logic [WARPS-1:0][LANES-1:0][32:0] addr_q;
     logic [WARPS-1:0][LANES-1:0][31:0] wdata_q;
     logic [WARPS-1:0][LANES-1:0]       mask_q;
 
@@ -129,7 +129,9 @@ module SK_lsu #(
     assign cur_store  = store_q[sel];
     assign cur_global = global_q[sel];
     assign cur_mask   = mask_q[sel];
-    assign cur_addr   = addr_q[sel];
+    for (genvar lane = 0; lane < LANES; lane++) begin : g_addr
+        assign cur_addr[lane] = addr_q[sel][lane][31:0];
+    end
     assign cur_wdata  = wdata_q[sel];
 
     // --- 预检查：最低的出错 lane 决定错误码（和黄金模型的 lane 升序检查一致）---
@@ -144,9 +146,9 @@ module SK_lsu #(
             if (cur_mask[lane]) begin
                 if (cur_addr[lane][1:0] != 2'b00) begin
                     lane_code = SK_STATUS_UNALIGNED;
-                end else if (cur_global && (cur_addr[lane] > 32'(GMEM_BYTES - 4))) begin
+                end else if (cur_global && (addr_q[sel][lane] > 33'(GMEM_BYTES - 4))) begin
                     lane_code = SK_STATUS_GMEM_OOB;
-                end else if (!cur_global && (cur_addr[lane] > 32'(SMEM_BYTES - 4))) begin
+                end else if (!cur_global && (addr_q[sel][lane] > 33'(SMEM_BYTES - 4))) begin
                     lane_code = SK_STATUS_SMEM_OOB;
                 end
             end

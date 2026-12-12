@@ -270,6 +270,29 @@ int main(int argc, char** argv) {
         b.run({EXIT});
         expect(b.debug(0x2c), 0, "结束时的 flush 状态");
     });
+    test("短镜像不能执行旧镜像的尾部", [&] {
+        b.run({NOP, EXIT});
+        b.run({NOP}, PC_OOB);
+        expect(b.debug(0x2b), 1, "短镜像末尾");
+    });
+    test("IMEM 容量、空洞和地址片选", [&] {
+        b.write(IMEM_ADDR, 1);
+        b.write(IMEM_WE, 1, 15, 2);  // 字 0 还未装载
+        b.deadline = b.ticks + 60000;
+        std::vector<Word> program(4096, BAD);
+        program[0] = (4094u << 6) | 0x32;  // JMP 到最后一个有效字
+        program.back() = EXIT;
+        b.load(program);
+        b.write(IMEM_ADDR, 0, 0);
+        b.write(IMEM_ADDR, 0x1000, 2);
+        b.write(IMEM_DATA, BAD);
+        b.write(IMEM_WE, 1, 15, 2);
+        b.write(IMEM_ADDR, 4096);
+        b.write(IMEM_WE, 1, 15, 2);  // 不能回绕改写字 0
+        b.write(CTRL, 1);
+        b.finish(OK);
+        expect(b.debug(0x32), 2, "JMP 和 EXIT");
+    });
     test("两个 block，首末行都写回", [&] {
         b.write(GRID, 2);
         mem.wr_delay = 60;

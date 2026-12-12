@@ -1,0 +1,27 @@
+# 主机侧先把字节地址转为字地址，避免 0x7ffc 和 0x1ffc 共用一个位置。
+program = "smem_edges.s"
+nwarp = 1
+block_dim = 4
+
+[[init]]
+space = "smem"
+addr = 0x1ffc
+words = [77]
+
+[[init]]
+space = "smem"
+addr = 0x7ffc
+words = [88]
+
+[[check]]
+space = "smem"
+addr = 0x1ffc
+words = 1
+
+[[check]]
+space = "smem"
+addr = 0x7ffc
+words = 1
+
+[expect]
+status = "OK"

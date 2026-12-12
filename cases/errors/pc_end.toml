@@ -1,0 +1,7 @@
+# NOP 后没有 EXIT，下一次取指刚好越过镜像
+words = [0x0000003a]
+nwarp = 1
+block_dim = 4
+
+[expect]
+status = "PC_OOB"

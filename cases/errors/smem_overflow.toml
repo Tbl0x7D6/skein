@@ -1,0 +1,7 @@
+# ADDI r1,r0,-4 / STS [r1+4],r1，不能回绕到 0
+words = [0xffc00050, 0x00400861, 0x0400003a]
+nwarp = 1
+block_dim = 4
+
+[expect]
+status = "SMEM_OOB"

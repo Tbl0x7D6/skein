@@ -66,6 +66,7 @@ module tb_axil_host #(
             addr_q  <= '0;
             wdata_q <= '0;
             rdata_q <= '0;
+            rsp_error_o <= 1'b0;
             aw_done_q <= 1'b0;
             w_done_q  <= 1'b0;
         end else begin
@@ -90,6 +91,7 @@ module tb_axil_host #(
                 T_WB: begin
                     if (m_bvalid_i) begin
                         rdata_q <= '0;
+                        rsp_error_o <= (m_bresp_i != 2'b00);
                         state_q <= T_RSP;
                     end
                 end
@@ -99,6 +101,7 @@ module tb_axil_host #(
                 T_RR: begin
                     if (m_rvalid_i) begin
                         rdata_q <= m_rdata_i;
+                        rsp_error_o <= (m_rresp_i != 2'b00);
                         state_q <= T_RSP;
                     end
                 end
@@ -106,8 +109,5 @@ module tb_axil_host #(
             endcase
         end
     end
-
-    assign rsp_error_o = ((state_q == T_WB) && m_bvalid_i && (m_bresp_i != 2'b00)) ||
-                         ((state_q == T_RR) && m_rvalid_i && (m_rresp_i != 2'b00));
 
 endmodule

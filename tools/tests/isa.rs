@@ -851,3 +851,49 @@ fn writes_to_r0_are_dropped() {
     assert_eq!(gprs(&m, 0, 0), [0, 0, 0, 0]);
     assert_eq!(gprs(&m, 3, 0), [7; 4]);
 }
+
+#[test]
+fn imem_limit_includes_expanded_instructions() {
+    let mut source = "NOP\n".repeat(IMEM_WORDS - 1);
+    source.push_str("EXIT\n");
+    let image = asm::assemble(&source).unwrap();
+    assert_eq!(image.words.len(), IMEM_WORDS);
+    assert_eq!(Machine::new(image.words, one_warp()).run(), Status::Ok);
+    source.push_str("EXIT\n");
+    assert!(asm::assemble(&source).is_err());
+    let mut machine = Machine::new(vec![enc_sys(Sys::Exit.code()); IMEM_WORDS + 1], one_warp());
+    assert_eq!(machine.run(), Status::BadLaunch);
+    assert_eq!(machine.steps, 0);
+    assert!(asm::assemble(&("NOP\n".repeat(IMEM_WORDS - 1) + "LI r1, 0x12345678")).is_err());
+}
+
+#[test]
+fn out_of_range_branch_preserves_the_full_target() {
+    for (offset, target) in [(65536, 65537), (-2i32, u32::MAX)] {
+        let jump = enc_j(OP_JMP, offset as u32 & 0x3ff_ffff);
+        let mut machine = Machine::new(vec![jump, enc_sys(Sys::Exit.code())], one_warp());
+        assert_eq!(machine.run(), Status::PcOob);
+        assert_eq!(machine.fault, Some((0, target as usize)));
+    }
+}
+
+#[test]
+fn reserved_predicates_fail_before_lane_access() {
+    for field in 9..=15 {
+        let gate = Gate {
+            field,
+            invert: false,
+        };
+        for word in [
+            enc_ri(OP_ADDI, 1, 0, gate, 0),
+            enc_ri(OP_LDG, 1, 0, gate, 0),
+            enc_r(OP_SEL, 1, 0, 0, gate, 0),
+            enc_r(OP_MASK, 1, 0, 0, gate, 0),
+            enc_sr(1, 0, gate),
+        ] {
+            let mut m = Machine::new(vec![word], one_warp());
+            assert_eq!(m.run(), Status::BadInsn);
+            assert_eq!(m.fault, Some((0, 1)));
+        }
+    }
+}
