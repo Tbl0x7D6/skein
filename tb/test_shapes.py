@@ -1,4 +1,4 @@
-"""检查扫描口是否覆盖 SHAPE 声明的全部线程。用法见 make shapes。"""
+"""检查扫描口和性能计数是否覆盖 SHAPE 声明的全部线程。用法见 make shapes。"""
 
 import json
 import os
@@ -64,13 +64,30 @@ program = "last.s"
 [expect]
 status = "UNALIGNED"
 """)
+    # 步长为一个 bank 组，所有地址落在 bank 0 的不同字。每个 warp 屏蔽 lane 0。
+    shift = (4 * lanes).bit_length() - 1
+    (output / "perf.s").write_text(f"""
+    SREAD r1, S_TID
+    SREAD r2, S_LANEID
+    CMP.NE p0, r2, r0
+    SHLI r3, r1, {shift}
+    @p0 STS [r3], r1
+    @p0 LDS r4, [r3]
+    @p0 FMA r5, r4, r4
+    EXIT
+""")
+    (output / "perf.toml").write_text(header + """
+program = "perf.s"
+[expect]
+status = "OK"
+""")
 
     # 逐寄存器、谓词及内存比对由已有 runner 执行。只传本轮生成的文件。
     subprocess.run([
         os.environ.get("CARGO", "cargo"), "run", "--quiet", "--manifest-path",
         "tools/Cargo.toml", "--bin", "skein-case", "--", "--require-all",
         "--rtl-tb", tb, "--work-dir", output,
-        output / "ids.toml", output / "vec.toml", output / "last.toml",
+        output / "ids.toml", output / "vec.toml", output / "last.toml", output / "perf.toml",
     ], check=True)
     # 独立验证物理编号，不依赖黄金模型的 TID 实现或同一条位宽公式。
     state = json.loads((output / "ids/state.json").read_text())
@@ -83,7 +100,18 @@ status = "UNALIGNED"
     last = json.loads((output / "last/state.json").read_text())
     if last["fault"] != {"wid": warps - 1, "pc": 4}:
         raise ValueError(f"{shape} 末 warp 异常坐标错误 {last['fault']}")
-    print(f"{shape} 全部 {capacity} 个线程编号和末 warp 异常坐标正确", flush=True)
+    # 5 条全掩码，3 条只执行 lanes-1 个 lane。第一轮不算额外轮。
+    perf = json.loads((output / "perf/state.json").read_text())["perf"]
+    expected_counts = {
+        "active_lanes": (8 * lanes - 3) * warps,
+        "fma_lanes": (lanes - 1) * warps,
+        "lds_replay": (lanes - 2) * warps,
+        "sts_replay": (lanes - 2) * warps,
+    }
+    for key, want in expected_counts.items():
+        if perf[key] != want:
+            raise ValueError(f"{shape} {key} 期望 {want}，读到 {perf[key]}")
+    print(f"{shape} 全部 {capacity} 个线程编号、末 warp 异常坐标和性能计数正确", flush=True)
 
 
 if __name__ == "__main__":
