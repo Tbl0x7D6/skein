@@ -263,6 +263,9 @@ impl Case {
     /// 跑完之后，`[expect]` 里写了的东西是否都对得上；返回所有问题。
     pub fn check_golden(&self, machine: &Machine) -> Vec<String> {
         let mut problems = Vec::new();
+        if machine.limit_hit {
+            problems.push("黄金模型超过 max_steps，未执行到正常结束".to_string());
+        }
         let Some(expect) = &self.spec.expect else {
             return problems;
         };

@@ -51,3 +51,14 @@ fn cases_are_well_formed() {
             .unwrap_or_else(|err| panic!("{}: {err}", case.name));
     }
 }
+
+#[test]
+fn incomplete_execution_cannot_pass_even_without_expectations() {
+    let mut case = Case::load(&cases_dir().join("directed/sum.toml")).unwrap();
+    case.spec.max_steps = Some(1);
+    case.spec.expect = None;
+    let mut machine = case.machine(false).unwrap();
+    machine.run();
+    assert!(machine.limit_hit);
+    assert!(!case.check_golden(&machine).is_empty());
+}
