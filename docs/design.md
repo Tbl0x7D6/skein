@@ -533,11 +533,11 @@ break 的 lane 已经不在 `r25` 里，直到 `L_done` 的 `MREST r24` 才回�
 | S4 Execute | ALU / 访存地址 / 分支判定 / mask / `SHFL` / `VOTE`；访存请求在这里进 `SK_lsu` | `exwb_*` |
 | S5 Commit | 写寄存器堆、谓词、`M`；改 warp 状态（`BAR` / `EXIT`） | — |
 
-**每条 warp 最多一条指令在流水里**（`warp_busy`）：发射后要等 4 拍才轮到它再发射，
-所以寄存器堆的写一定在下一次读之前落地，不需要前递；也不会出现"某条指令卡在中间某一
-级、把这一级占死"的情况，每一级永远只服务一条在飞的指令。代价是单 warp 的 IPC 上限
-只有 0.2 上下，靠多 warp 轮流填（4 条 warp 时上限 0.8）。这是刻意的取舍：用最小面积
-换多 warp 藏延迟，前递 + 多条在飞留给以后真需要单 warp 吞吐的时候。
+**同一 warp 何时能再次发射**　普通算术指令在第 0 拍发射，接下来的 4 拍
+`warp_busy` 挡住这条 warp，第 5 拍可以再次发射。上一条的写回早于下一条的译码读，
+所以不需要 ALU 前递。单 warp 的稳态发射上限为每拍 0.2 条指令，4 个 warp 轮转
+时为 0.8 条。`BAR`、`EXIT` 需要多等一拍到提交。访存交给 LSU 后可与同一
+warp 后续无关的计算重叠，数据依赖见下文。
 
 取指是两级寄存器（`f1` 出地址、`f2` 对齐 PC）。IMEM 有一拍读延迟，PC 和指令必须一起
 进 IF/ID，否则译码拿到的是"下一条的 PC + 上一条的指令"。
@@ -663,23 +663,22 @@ BO 的地址可能超过 4 GB，而 ISA 的寄存器只有 32 位。目前只用
   操作数选择、LSU 和布线延迟，按固定工作量比较每秒输出数及单位面积吞吐。
 - IMEM 16 KB、shared 32 KB 是否够用：sgemm 64×64 的 A+B 正好占满 32 KB，再大的
   矩阵要分块（§12.11 的 bench 就是这么写的）。
-- shared bank 数取 lane 数（4）：sgemm 把 A 转置成 `A_T[k][i]`，内层 lane 间连续，
-  4 bank 就够；8 bank 的收益要等出现"四个 lane 落在同一 bank 的不同 row"的 kernel
-  再说。
-- 单 warp 的吞吐：现在每条 warp 最多一条指令在流水里（发射间隔 4 拍），换掉了前递和
-  "清年轻指令"。要让单 warp 也接近 1 IPC，得允许 2 条以上在飞 + 前递，复杂度上一个
-  台阶——等真出现"warp 不够多、又需要单 warp 吞吐"的场景再说。
-- 每个 warp 只有 1 个访存请求槽：`LDG; LDG; 用` 这种写法第二条要等前一条排空。要不要
-  给每个 warp 2–4 个槽（scoreboard 也跟着从"按寄存器"改成"按槽"），看 P5 合并器的
-  数据再定：M5 里 sgemm 的 LSU 忙了 60 万拍（占总周期六成），这个方向有收益。
+- shared 的 bank 数等于 lane 数。默认 4 bank 下，原版 sgemm 转置 A 的代价在协作
+  写入阶段，每条 `STS` 最多要分四轮。换一种线程到输出列的映射能让 A 保持行主序，
+  内层同址读广播，详见 [R3 的分块实验](plan.md#r3-性能计数与基准程序)。
+- 每个 warp 最早隔 5 拍再次发射普通算术指令。4 个 warp 稳态下每 5 拍有 1 拍空闲。
+  R4 先比较缩短取指与多驻留几个 warp 的时序和面积。允许同一 warp 多条未提交指令
+  还需要处理数据前递、分支和异常取消。
+- 每个 warp 只有 1 个访存请求槽。连续两条读可能因目标寄存器或槽位被占用而重发。
+  R3 的原版矩阵乘里 `lsu_busy` 有 604,672 拍，其中含有正常工作的周期。要评估
+  多个槽的价值，还需看 `replay_slot`、调度空拍和固定工作量的总周期。
 - sgemm 是否需要 `MUL` 之外的整数除法，还是用移位/循环代替。
 - 字节/半字访存什么时候加（v0.1 只做 32 位字）。
 - L1 再往上加什么：现在是阻塞式、单 MSHR、命中才省事务；多 outstanding、write
   buffer、prefetch 都留给后面按数据决定。
-- 流式写要不要免掉取行（no-fetch-on-write-miss / streaming store）：vecadd 的 C
-  数组没有任何复用，写要先把整行取回来（写分配）再整行写回，full 配置下这块流量
-  是 64 笔事务里的 32 笔（另外 32 笔是输入行的填充）。现在它不亏（15209 拍 vs
-  coal 的 22117 拍），省的是字节不是拍数；等真有带宽敏感的流式 kernel 时再做。
+- 流式写能否省掉写缺失的取行？以 1,024 项向量加为例，三个数组各占 64 行。
+  full 共读 192 行，其中 128 行来自 A、B，另有 64 行为了写 C 而读入，结束再写回
+  64 行。若要省下 C 的取行，需要证明整行所有字节都会被覆盖，或保留未写字节。
 - ~~AXI 数据宽度~~（P6.2 已定）：master 直接做成 512-bit、一次一整行，不再需要
   位宽转换——上游请求本来就都落在一条 64 B 行内，压成 len=0 的事务最省。
 
@@ -861,7 +860,7 @@ Vitis RTL kernel + XRT 是 Xilinx 官方支持的上板路线，平台、shell �
 下表为 R1 的 `make m5` 复测，报告在 `build/m5/report.txt`。
 `cases/bench/` 两个程序都使用 4×4、16 线程，AXI 读写各加 20 拍固定等待。
 这是对照实验的假设值。`cycles` 包含主机轮询，IPC 分母取核内 `perf.cycles`。
-现有 `axi_stall` 实际统计 AXI 忙周期，不能单独用它估计背压时间。
+R1 快照中名为 `axi_stall` 的字段统计 AXI 忙周期，R3 将该项更名为 `axi_busy`，见 §13。
 
 - `base`：`SK_COALESCE=0`、`SK_L1=0`——每条 lane 一笔事务，P4 的行为；
 - `coal`：只开 coalescer，L1 关；
@@ -919,35 +918,79 @@ U250 板卡（shell 4.1 + XRT 2.21.75），用的 bitstream 是
 
 ## 13. 性能计数器
 
-计数器是 M3（IPC 曲线）和 M5（带宽/事务对比表）的数据来源，不改 ISA；黄金模型和 RTL
-用同一份指令分类，方便对拍。
+先选定工作量和计时范围。例如 64×64 整数矩阵乘需要 `64³ = 262,144` 次有效乘加。
+用这个数除以核内周期可比较同频下的计算吞吐。`retired / cycles` 是每拍退休的
+warp 指令数（IPC），包括地址计算、循环分支和同步。优化程序会改变这个分子。
 
-| 组 | 计数 | 用途 |
+[SK_ctrl](../rtl/top/SK_ctrl.sv) 在一次 launch 的第一个 block 启动时清零。
+[SK_core](../rtl/core/SK_core.sv) 输出事件，[SK_perf](../rtl/perf/SK_perf.sv)
+只在 `S_RUN`、`S_FLUSH`、`S_DRAIN` 累加。多 block 取和，去掉主机装载、轮询
+和 block 间的启动空档。`done` 后冻结，读回再启动下一次。计数器均为 32 位无符号数，
+溢出会回绕。两个 lane 计数每拍最多增加 `NUM_LANES`，长任务要按最快的计数器缩短测量窗口。
+
+### 13.1 每拍只分到一类
+
+`S_RUN` 时先看有没有发射。没有发射时，只看仍处于 RUN 的 warp，按 `warp_busy`
+和 `warp_wait` 分组。前者在主流水里，后者重发后等访存排空，含等待标志清除的尾拍。
+某些 warp 在等数据、其余 warp 在流水里时，统计为混合空拍。这样不会因轮询起点改变归因。
+`BAR` 等待中的 warp 不参与分组。所有 warp 都离开 RUN 后，释放屏障或检测结束仍需一拍。
+
+```text
+cycles = issued + stall_pipe + stall_mem + stall_mixed + stall_no_warp
+       + flush_cycles + drain_cycles
+replay = replay_dep + replay_slot + replay_fence
+```
+
+正常结束还满足 `issued = retired + replay` 和 `drain_cycles = 0`。所以能把整个
+launch 的发射数拆成退休数和重发数。单拍看，发射、译码重发和退休属于不同流水级，
+可能同时发生。异常会丢弃在途指令，不能再用退休和重发还原发射数。
+[工程手册](practice.md#191-用波形核对计数)中有同拍发射和重发的例子。
+
+### 13.2 调试扫描地址
+
+下表的地址是写入 `DBG_ADDR` 的值，随后读 `DBG_DATA`，见 §5.6。
+仿真与 XRT 主机共用[地址表](../sw/runtime/skein_abi.h)。R3 保留 `0x30–0x52`
+的位置，旧快照把 `0x3e` 标成了 `axi_stall`。比较历史结果时该项对应现在的 `axi_busy`。
+
+| 地址 | 快照字段 | 何时计数 |
 |---|---|---|
-| 周期/发射 | `CYCLE`、`INST_ISSUED`、`INST_RETIRED`、`REPLAY`、`BARRIERS` | IPC = `INST_RETIRED / CYCLE`；M3 用同一个 kernel 跑 `NWARP = 1/2/4` 各一遍画曲线 |
-| 停顿 | `STALL_NO_WARP`、`LSU_BUSY` | 外加读的时候算的 `CYCLE - INST_ISSUED`（总共几拍没发射）：判断 IPC 低是缺 warp 还是访存没排空 |
-| shared | `LDS_TXN`、`STS_TXN`、`LDS_REPLAY` | 一条 `LDS/STS` 算一笔；`LDS_REPLAY` 数 load 因为 bank 冲突多花的轮数 |
-| global/AXI | `AXI_RD_TXN`、`AXI_WR_TXN`、`AXI_RD_BEATS`、`AXI_WR_BEATS`、`AXI_STALL` | M5 的对比表（§12.11）。事务 = AXI 突发（现在恒为一整行 64 B）；beat = 核侧搬的 8 字节块（`beats × 8` 是核侧字节）；总线字节 = 事务 × 64 |
-| L1 | `L1_RD_HIT`、`L1_RD_MISS`、`L1_WR_HIT`、`L1_WR_MISS`、`L1_WB` | 命中率和脏行写回的代价 |
-| 指令分类 | `INST_RETIRED[class]` × 15 类 | 和黄金模型的 `op_counts` 逐类对拍，指令 mix 错了立刻能看出来 |
+| `0x30` | `cycles` | 上述三个核状态，每拍一次 |
+| `0x31–0x33` | `issued`、`retired`、`replay` | 调度发射、有效无故障指令提交、译码要求重发，单位为 warp 指令 |
+| `0x34` | `barriers` | 全块屏障放行一次 |
+| `0x35` | `stall_no_warp` | 无发射且没有处于 RUN 的 warp |
+| `0x36` | `lsu_busy` | 至少一个 warp 的请求槽被占用，包含正在服务的请求 |
+| `0x37–0x39` | `lds_txn`、`sts_txn`、`lds_replay` | 非空共享读、写请求完成数，及读的额外 bank 轮数 |
+| `0x3a–0x3b` | `axi_rd_txn`、`axi_wr_txn` | AR 握手，或同一笔写的 AW 与 W 均已握手。外部每笔占 64 B 数据宽度 |
+| `0x3c–0x3d` | `axi_rd_beats`、`axi_wr_beats` | 核侧拆包或组包的 8 B 单元数 |
+| `0x3e` | `axi_busy` | AXI 适配器不在 IDLE，含核侧串行搬运和内部完成通知 |
+| `0x3f–0x43` | `l1_rd_hit`、`l1_rd_miss`、`l1_wr_hit`、`l1_wr_miss`、`l1_wb` | 按送入 L1 的行请求计命中和缺失，另计替换与结束时的脏行写回请求 |
+| `0x44–0x52` | `class[0..14]` | 15 类退休指令，与黄金模型 `op_counts` 逐类核对 |
+| `0x53` | `active_lanes` | 退休时累加这条指令执行前有效掩码中的 1 的个数 |
+| `0x54` | `sts_replay` | 共享写的额外 bank 轮数 |
+| `0x55–0x57` | `stall_pipe`、`stall_mem`、`stall_mixed` | 无发射且 RUN warp 仅在流水中、仅在等访存、两类都有 |
+| `0x58–0x59` | `flush_cycles`、`drain_cycles` | 结束时扫描和写回 L1 的周期，异常后排空旧请求的周期 |
+| `0x5a` | `axi_stall` | 外部五个通道任一出现 `VALID && !READY`，同拍最多一次 |
+| `0x5b` | `axi_resp_wait` | R 或 B 通道 `READY && !VALID`，核已准备接收且响应尚未出现 |
+| `0x5c–0x5e` | `replay_dep`、`replay_slot`、`replay_fence` | 按优先级归为寄存器依赖、访存槽被占用、`BAR` 或 `EXIT` 前未排空 |
+| `0x5f` | `fma_lanes` | 只对退休的整数 `FMA` 累加有效 lane 数 |
 
-- 黄金模型已经按分类统计指令条数（`skein-run --stats` 和 `--dump-state` 里的
-  `op_counts`）；`skein-case` 拿 `INST_RETIRED` 的总数和黄金模型的 `steps` 对拍——
-  对不上就是 RTL 的 bug，这比"结果正确"更早暴露吞吐问题。P5 起还逐类对拍
-  `INST_RETIRED[class]` 和 `op_counts`。
-- RTL 侧：`SK_perf.sv` 放一组 32 位计数器，各流水级给 one-hot 事件；一次 launch 的
-  第一拍清零（多 block 只在开头清一次）、`done` 之后自然冻结。200 MHz 下 32 位要
-  20 s 才回绕，够用。
-- 读出口就是 §5.6 的调试扫描口：`0x30-0x43` 是通用计数器、`0x44-0x52` 是指令分类，
-  `tb_core` 和上板主机都用它读。
-- "没发射"只记两个量：总数用 `CYCLE - INST_ISSUED` 现算（不占计数器），
-  `STALL_NO_WARP` 数"一条 RUN 状态的 warp 都没有"（都在 BAR 上等 / 已经 EXIT）。
-  更细的"在等 load 数据 / 等访存槽 / 指令还没走完"不做了：同一拍几条 warp 各有各的
-  原因，硬摊到其中一条头上（早先按轮询指针取第一条）会随指针漂移，读数不可信。
-  要再看细的，就按 warp 分别计数。
-- 没有 `STALL_FETCH`。IMEM 有一个同步取指读口，发射级一拍一条，不存在取指排队。分支也只改
-  自己 warp 的 PC，不占整条流水，所以没有 `STALL_BRANCH`。
-- 单 outstanding 的 AXI master 不需要 `LDG_INFLIGHT_MAX`（恒为 1），等真加了
-  outstanding 再补。
-- 落地阶段：`CYCLE`/`INST_*`/`STALL_*` 在 P3，`AXI_*`/`L1_*`/分类计数在 P5
-  （已完成，见 [plan.md](plan.md)）。
+### 13.3 哪些数能相加
+
+- **有效 lane**　可门控的指令取 `M` 与指令门控谓词的交集，其他指令取执行前的
+  `M`。只有支持取反的编码能用 `@!p`，访存指令需要在比较时反转条件。`SEL` 的谓词
+  用来选值。控制、掩码和投票指令也按此口径统计，即使结果会广播。
+  因此 `active_lanes / (retired × NUM_LANES)` 描述掩码利用率，不能据此推算 DSP 利用率。
+- **重发和分轮**　[scoreboard](../rtl/sched/SK_scoreboard.sv) 发现读写未就绪的 load
+  目标时优先记 `replay_dep`，即使访存槽也满了。[LSU](../rtl/core/SK_lsu.sv) 内部
+  每个 bank 每轮服务一个不同的字。同址读广播、同址写去重。非空请求的额外轮数等于
+  各 bank 中不同字数的最大值减一。等待写口不会多算一轮。空掩码的访存仍可退休，
+  共享请求数和额外轮数均为零。内部多轮不需要把同一条指令重新发射。
+- **AXI**　当前只允许一笔在途，`axi_stall + axi_resp_wait ≤ axi_busy ≤ cycles`。
+  以后若能边发地址边等上一次的响应，需要重审这个关系。LSU、AXI、L1 都能和发射或
+  收尾重叠，不能把它们再加进 §13.1。`stall_mem` 还包括 shared 等待，用它估计 DDR
+  延迟会混入其他开销。
+
+[对拍工具](../tools/src/bin/skein-case.rs) 每次都校验互斥周期、重发分类和忙周期边界。
+正常结束再比对[黄金模型](../tools/src/golden.rs)能独立计算的退休、屏障、活跃 lane、
+共享请求和分轮。`--stats` 控制打印，测量和校验始终开启。完整实验见
+[R3 验收记录](plan.md#r3-验收记录)。

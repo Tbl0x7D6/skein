@@ -171,6 +171,50 @@ puts [llength [lsearch -all -glob $ends */u_regfile/*/WE]]
 - 取指越界（`PC_OOB`）在 S3 判：这条指令直接丢掉、报错，trap 记的是被取的那个地址
   （黄金模型也是"PC 不前进"这个语义）。
 
+#### 1.9.1 用波形核对计数
+
+先用一个 warp 练习。执行 `make wave CASE=cases/directed/perf_mask.toml`，
+打开 `build/perf_mask.fst`，对照[带谓词的程序](../cases/directed/perf_mask.s)和
+`build/wave/perf_mask/state.json`。在 `u_core.u_perf.retired_i` 为 1 的上升沿
+采样 `lanes_i`。16 次退休依次读到 `4 4 4 4 / 2 2 2 2 / 4 4 2 0 / 0 0 2 4`，
+合计 40。三条 `FMA` 各贡献 2、2、0 个 lane。最后两次访存被谓词全部屏蔽，
+没有新共享请求。两次译码重发只增加发射数，最终 `18 = 16 + 2`。
+
+再看四个 warp 共用 LSU 的情况。执行下面的命令可复现 `make bench` 中
+`mixed` 延迟 20 拍的那一行。`make wave` 的默认 AXI 额外延迟是 2 拍，
+这里显式指定 20 拍。输出目录分开，避免覆盖基准的快照。
+
+```bash
+make tb-trace
+cargo run --quiet --manifest-path tools/Cargo.toml --bin skein-case -- \
+    --rtl-tb build/obj_core_trace/tb_core_trace --require-all --stats \
+    --work-dir build/wave --wave build/mixed.fst --axi-latency 20 \
+    cases/kernels/memory/mixed.toml
+```
+
+[程序](../cases/kernels/memory/mixed.s)让 W0、W2 从全局内存读，W1、W3 从共享内存读。
+每次读完先更新地址，再用 `ADD r7,r7,r6` 累加刚读的值。PC 按指令字编号。
+用上升沿前的信号值，第一次 `u_perf.run_i` 为 1 的上升沿记作第 0 拍。
+`warp_busy` 和 `warp_wait` 均按 W3 到 W0 显示。发射看 `issue_valid / issue_wid / fetch_pc`，
+重发看 `replay / ifid_wid_q / ifid_pc_q`。
+
+| 拍 | 发射 | 译码重发 | busy | wait | 这一拍怎么看 |
+|---:|---|---|---|---|---|
+| 45 | W0 PC 9 | — | `1110` | `0000` | 第一条 `LDG` |
+| 46 | W1 PC 15 | — | `1101` | `0000` | 独立的 `LDS` 紧随其后 |
+| 58 | W3 PC 17 | W0 PC 11 | `0111` | `0000` | 调度端算一次发射。译码端 W0 读 `r6` 太早，同时 AXI 在等 R |
+| 59 | — | W1 PC 17 | `1110` | `0001` | W0 已转入等待，另三个还在流水里，算 `stall_mixed` |
+| 62 | — | — | `0000` | `1111` | 全部在等，算 `stall_mem` |
+| 78 | — | — | `0000` | `1111` | R 已有效，核侧还要拆包，调度器仍在等 |
+| 92 | W0 PC 11 | — | `0000` | `1110` | W0 再次发射同一条加法 |
+| 94 | — | — | `0001` | `1110` | `u_perf.lds_txn_i` 为 1，W1 的共享读完成 |
+| 96 | W1 PC 17 | — | `0001` | `1100` | W1 重新发射加法 |
+
+完整波形里，`warp_lsu_busy` 非零的 18,000 拍中有 4,793 拍同时发射。
+`m_axi_rready_o && !m_axi_rvalid_i` 的 8,000 拍中有 2,790 拍同时发射，
+却没有一拍完成共享读。R5 若把两条路径分开调度，可以先检查这个交集是否开始出现，
+再看总周期。计数器只给出各自的总数，求交集需逐拍看波形。
+
 ### 1.10 禁止事项速查
 
 | 禁止 | 替代 |
@@ -281,6 +325,12 @@ make asm SRC=cases/bench/sgemm64/sgemm64.s
 sudo sw/runtime/skein_run --xclbin build/u250_150/skein.xclbin \
     --image build/sgemm64.bin --workload sgemm64 --bdim 8
 ```
+
+R3 镜像配合 `--stats` 可在 `done` 后读出[性能计数器](design.md#13-性能计数器)。
+旧镜像按原命令运行，缺少 R3 扩展计数时 `--stats` 会报错。若要换成
+`make bench` 生成的 `build/bench/latency-20/rowmajor/rowmajor.bin`，
+仍用 `--workload sgemm64`，将 `--bdim` 设为 16。目录里的 20 只用于 RTL 测试台，
+板上等待取决于平台。生成的四个分块版本都固定 16 线程，不能沿用上例的 8 线程。
 
 ### 2.4 板卡限制与 SLR/DDR 映射
 
