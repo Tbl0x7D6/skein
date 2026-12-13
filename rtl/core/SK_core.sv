@@ -89,7 +89,7 @@ module SK_core #(
     // 0x21 = 该 (warp, lane) 的谓词，0x22 = 架构 PC，0x23 = STATUS，0x24 = S4 阶段指令，
     // 0x25 = {done, 在跑}，0x26 = S4 阶段 PC，0x27 = 该 warp 的状态，
     // 0x29-0x2B = trap（出错停机时才有意义），
-    // 0x30-0x43 = 通用性能计数器，0x44-0x52 = 按指令类的 retired（SK_perf）
+    // 0x30-0x5F = 性能计数器（含 0x44-0x52 的指令分类，见 SK_perf）
     input  logic [7:0]                        dbg_addr_i,
     input  logic [WARP_W-1:0]                 dbg_wid_i,
     input  logic [LANE_W-1:0]                 dbg_lane_i,
@@ -263,7 +263,7 @@ module SK_core #(
     logic [NUM_LANES-1:0] gm_req_mask;
     logic [NUM_LANES-1:0] gm_wb_mask;
     logic [NUM_LANES-1:0][31:0] gm_wb_data;
-    logic                 ev_lds_txn, ev_sts_txn, ev_lds_replay;
+    logic                 ev_lds_txn, ev_sts_txn, ev_lds_replay, ev_sts_replay;
     // shared memory：LSU <-> 4 bank SRAM
     logic [NUM_LANES-1:0]       smem_req_mask, smem_we;
     logic [NUM_LANES-1:0][31:0] smem_addr, smem_wdata, smem_rdata;
@@ -587,7 +587,17 @@ module SK_core #(
     logic [31:0]                        exwb_npc_q;
     logic [3:0]                         exwb_fault_q;
     logic [3:0]                         exwb_class_q;
-    logic                               exwb_class_ok_q;
+    logic                               exwb_fma_q;
+    localparam int COUNT_W = $clog2(NUM_LANES + 1);
+    logic [COUNT_W-1:0]                 x_lanes, exwb_lanes_q;
+
+    // 记录本指令执行前的 M 和谓词门控结果。只在提交时累加，重发不重复计。
+    always_comb begin
+        x_lanes = '0;
+        for (int lane = 0; lane < NUM_LANES; lane++) begin
+            x_lanes += COUNT_W'(idex_act_q[lane]);
+        end
+    end
 
     SK_lsu #(.WARPS(NUM_WARPS), .LANES(NUM_LANES), .GPR_W(GPR_W)) u_lsu (
         .clk           (clk),
@@ -629,7 +639,8 @@ module SK_core #(
         .gm_wb_data_i  (gm_wb_data),
         .ev_lds_txn_o  (ev_lds_txn),
         .ev_sts_txn_o  (ev_sts_txn),
-        .ev_lds_replay_o(ev_lds_replay)
+        .ev_lds_replay_o(ev_lds_replay),
+        .ev_sts_replay_o(ev_sts_replay)
     );
 
     // --- shared memory：4 bank，主机口只给 testbench 用 ---
@@ -848,41 +859,51 @@ module SK_core #(
 
     // --- 性能计数器 ---
     logic [31:0] perf_data;
-    logic        no_run_warp;
+    // 外部通道只按拍计，AW 和 W 同时被挡也只加一。等待 R/B 出现另列。
+    wire axi_stall = (m_axi_arvalid_o && !m_axi_arready_i)
+                  || (m_axi_awvalid_o && !m_axi_awready_i)
+                  || (m_axi_wvalid_o  && !m_axi_wready_i)
+                  || (m_axi_rvalid_i  && !m_axi_rready_o)
+                  || (m_axi_bvalid_i  && !m_axi_bready_o);
+    wire axi_resp_wait = (m_axi_rready_o && !m_axi_rvalid_i)
+                      || (m_axi_bready_o && !m_axi_bvalid_i);
 
-    // 一条 RUN 状态的 warp 都没有：都在 BAR 上等 / 已经 EXIT。计数器只在 S_RUN 累加，
-    // 所以这里不带状态判断。
-    // 只管 S_RUN：S_FLUSH 是收尾（脏行写回），不算"没 warp 可发"
-    assign no_run_warp = (warp_run == '0) && (state_q == S_RUN);
-
-    SK_perf u_perf (
+    SK_perf #(.LANES(NUM_LANES)) u_perf (
         .clk            (clk),
         .aresetn        (aresetn),
-        .start_i        (perf_clear_i),
-        // flush 也是这次 block 的一部分（脏行写回），一起计
-        .run_i          ((state_q == S_RUN) || (state_q == S_FLUSH) || (state_q == S_DRAIN)),
+        .clear_i        (perf_clear_i),
+        .run_i          (state_q == S_RUN),
+        .flush_i        (state_q == S_FLUSH),
+        .drain_i        (state_q == S_DRAIN),
         .issued_i       (issue_valid),
-        .retired_i      (exwb_valid_q),
+        .retired_i      (exwb_valid_q && (exwb_fault_q == SK_STATUS_OK)),
         .replay_i       (replay),
+        .hazard_i       (sb_hazard),
+        .mem_i          (op_is_mem),
         .barrier_i      (bar_release),
-        .no_warp_i      (no_run_warp),
+        .any_wait_i     (|(warp_run & warp_wait)),
+        .any_busy_i     (|(warp_run & warp_busy)),
         .lsu_busy_i     (|warp_lsu_busy),
         .lds_txn_i      (ev_lds_txn),
         .sts_txn_i      (ev_sts_txn),
         .lds_replay_i   (ev_lds_replay),
+        .sts_replay_i   (ev_sts_replay),
         .axi_rd_txn_i   (ev_axi_rd_txn),
         .axi_wr_txn_i   (ev_axi_wr_txn),
         .axi_rd_beat_i  (ev_axi_rd_beat),
         .axi_wr_beat_i  (ev_axi_wr_beat),
-        .axi_stall_i    (axi_busy),
+        .axi_busy_i     (axi_busy),
+        .axi_stall_i    (axi_stall),
+        .axi_resp_wait_i(axi_resp_wait),
         .l1_rd_hit_i    (ev_l1_rd_hit),
         .l1_rd_miss_i   (ev_l1_rd_miss),
         .l1_wr_hit_i    (ev_l1_wr_hit),
         .l1_wr_miss_i   (ev_l1_wr_miss),
         .l1_wb_i        (ev_l1_wb),
         .class_i        (exwb_class_q),
-        .class_valid_i  (exwb_class_ok_q),
-        .addr_i         (dbg_addr_i[5:0]),
+        .lanes_i        (exwb_lanes_q),
+        .fma_i          (exwb_fma_q),
+        .addr_i         (dbg_addr_i),
         .data_o         (perf_data)
     );
 
@@ -1019,7 +1040,9 @@ module SK_core #(
                         exwb_bar_q      <= x_bar;
                         exwb_exit_q     <= x_exit;
                         exwb_class_q    <= x_class;
-                        exwb_class_ok_q <= (idex_ctrl_q.op != SK_OP_ILLEGAL);
+                        exwb_lanes_q    <= x_lanes;
+                        exwb_fma_q      <= (idex_ctrl_q.op == SK_OP_ALU)
+                                        && (idex_ctrl_q.alu_op == SK_ALU_FMA);
 
                         // 取指 PC 的三件事各改各的 warp，不能写成全局 if/else：
                         // 别的 warp 在发射时，重发的那条也必须把 PC 回退。
@@ -1117,8 +1140,7 @@ module SK_core #(
             8'h2A:   dbg_data_o = 32'(trap_wid_q);
             8'h2B:   dbg_data_o = trap_pc_q;
             8'h2C:   dbg_data_o = {30'd0, l1_flush_busy, (state_q == S_FLUSH)};
-            default: dbg_data_o = ((dbg_addr_i >= 8'h30) && (dbg_addr_i <= 8'h52)) ? perf_data
-                                 : ((dbg_addr_i < 8'd32) ? gpr_dbg : 32'd0);
+            default: dbg_data_o = (dbg_addr_i < 8'd32) ? gpr_dbg : perf_data;
         endcase
     end
 

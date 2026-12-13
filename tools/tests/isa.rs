@@ -846,6 +846,7 @@ fn consecutive_launches_clear_fault_and_counters_but_keep_memory() {
         assert_eq!(m.run(), Status::Ok);
         assert_eq!(m.fault, None);
         assert_eq!(m.steps, 3);
+        assert_eq!(m.work.active_lanes, 12);
         assert_eq!(m.barriers, 1);
         assert_eq!(m.op_counts().map(|(_, n)| n).sum::<u64>(), 3);
         assert_eq!(gprs(&m, 1, 0), [88; 4]);

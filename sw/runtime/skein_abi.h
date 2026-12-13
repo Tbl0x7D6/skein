@@ -7,6 +7,28 @@
 namespace skein {
 constexpr uint32_t IMEM_WORDS = 4096;  // SK_IMEM_KB * 1024 / 4
 
+// SK_perf 的调试地址。保留 0x44..0x52 给按指令类的退休计数。
+struct PerfCounter {
+    uint8_t addr;
+    const char* name;
+};
+constexpr PerfCounter PERF[] = {
+    {0x30, "cycles"},        {0x31, "issued"},        {0x32, "retired"},
+    {0x33, "replay"},        {0x34, "barriers"},      {0x35, "stall_no_warp"},
+    {0x36, "lsu_busy"},      {0x37, "lds_txn"},       {0x38, "sts_txn"},
+    {0x39, "lds_replay"},    {0x3a, "axi_rd_txn"},    {0x3b, "axi_wr_txn"},
+    {0x3c, "axi_rd_beats"},  {0x3d, "axi_wr_beats"},  {0x3e, "axi_busy"},
+    {0x3f, "l1_rd_hit"},     {0x40, "l1_rd_miss"},    {0x41, "l1_wr_hit"},
+    {0x42, "l1_wr_miss"},    {0x43, "l1_wb"},
+    {0x53, "active_lanes"},  {0x54, "sts_replay"},    {0x55, "stall_pipe"},
+    {0x56, "stall_mem"},     {0x57, "stall_mixed"},   {0x58, "flush_cycles"},
+    {0x59, "drain_cycles"},  {0x5a, "axi_stall"},     {0x5b, "axi_resp_wait"},
+    {0x5c, "replay_dep"},    {0x5d, "replay_slot"},   {0x5e, "replay_fence"},
+    {0x5f, "fma_lanes"},
+};
+constexpr uint8_t CLASS_BASE = 0x44;
+constexpr int NUM_CLASS = 15;
+
 // SHAPE 的两个计数各占 8 位。和 SK_ctrl 一样，单个元素仍保留 1 位编号。
 inline unsigned index_width(uint32_t count) {
     unsigned bits = 1;

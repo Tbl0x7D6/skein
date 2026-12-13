@@ -51,7 +51,7 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     wave: Option<PathBuf>,
 
-    /// 每个 case 多打一行性能计数器（IPC 的分解，M3 的曲线从这儿拿数据）
+    /// 打印核内周期、发射和重发分布、活跃 lane 及可重叠的访存事件
     #[arg(long)]
     stats: bool,
 
@@ -68,7 +68,6 @@ struct Snapshot {
     cycles: u64,
     #[serde(default)]
     fault: Option<SnapshotFault>,
-    #[serde(default)]
     perf: Perf,
     warps: Vec<SnapshotWarp>,
     #[serde(default)]
@@ -83,53 +82,150 @@ struct SnapshotFault {
 }
 
 /// RTL 的性能计数器（`SK_perf`，见 docs/design.md §13）。
-#[derive(Deserialize, Debug, Default)]
+// 缺项即拒绝。旧版 testbench 把 AXI 忙误标为 stall，不能用零填充新计数器。
+#[derive(Deserialize, Debug)]
 struct Perf {
-    #[serde(default)]
     cycles: u64,
-    #[serde(default)]
     issued: u64,
-    #[serde(default)]
     retired: u64,
-    #[serde(default)]
     replay: u64,
-    #[serde(default)]
     barriers: u64,
-    #[serde(default)]
     stall_no_warp: u64,
-    #[serde(default)]
+    stall_pipe: u64,
+    stall_mem: u64,
+    stall_mixed: u64,
+    flush_cycles: u64,
+    drain_cycles: u64,
+    replay_dep: u64,
+    replay_slot: u64,
+    replay_fence: u64,
+    active_lanes: u64,
+    fma_lanes: u64,
     lsu_busy: u64,
-    #[serde(default)]
     lds_txn: u64,
-    #[serde(default)]
     sts_txn: u64,
-    #[serde(default)]
     lds_replay: u64,
-    #[serde(default)]
+    sts_replay: u64,
     axi_rd_txn: u64,
-    #[serde(default)]
     axi_wr_txn: u64,
-    #[serde(default)]
     axi_rd_beats: u64,
-    #[serde(default)]
     axi_wr_beats: u64,
-    #[serde(default)]
+    axi_busy: u64,
     axi_stall: u64,
-    #[serde(default)]
+    axi_resp_wait: u64,
     l1_rd_hit: u64,
-    #[serde(default)]
     l1_rd_miss: u64,
-    #[serde(default)]
     l1_wr_hit: u64,
-    #[serde(default)]
     l1_wr_miss: u64,
-    #[serde(default)]
     l1_wb: u64,
-    #[serde(default)]
-    class: Vec<u64>,
+    class: [u64; OpClass::ALL.len()],
 }
 
 impl Perf {
+    fn check(&self, machine: &Machine, problems: &mut Vec<String>) {
+        // 只加互斥项。译码重发、访存和退休可以与本拍调度并行。
+        let accounted = self.issued
+            + self.stall_no_warp
+            + self.stall_pipe
+            + self.stall_mem
+            + self.stall_mixed
+            + self.flush_cycles
+            + self.drain_cycles;
+        if accounted != self.cycles {
+            problems.push(format!(
+                "周期分类合计 {accounted}，核内周期 {}",
+                self.cycles
+            ));
+        }
+        if self.replay != self.replay_dep + self.replay_slot + self.replay_fence {
+            problems.push("重发原因之和不等于 replay".into());
+        }
+        if self.axi_stall + self.axi_resp_wait > self.axi_busy
+            || self.axi_busy > self.cycles
+            || self.lsu_busy > self.cycles
+        {
+            problems.push("总线握手等待超过忙周期，或忙周期超过核内周期".into());
+        }
+        // 异常会丢弃在途指令，只验证硬件内部的计数关系。
+        if machine.status != Status::Ok {
+            return;
+        }
+        let w = &machine.work;
+        for (name, actual, expected) in [
+            (
+                "issued = retired + replay",
+                self.issued,
+                self.retired + self.replay,
+            ),
+            ("drain_cycles", self.drain_cycles, 0),
+            ("retired", self.retired, machine.steps),
+            ("barriers", self.barriers, machine.barriers),
+            ("active_lanes", self.active_lanes, w.active_lanes),
+            ("fma_lanes", self.fma_lanes, w.fma_lanes),
+            ("lds_txn", self.lds_txn, w.lds_txn),
+            ("sts_txn", self.sts_txn, w.sts_txn),
+            ("lds_replay", self.lds_replay, w.lds_replay),
+            ("sts_replay", self.sts_replay, w.sts_replay),
+        ] {
+            if actual != expected {
+                problems.push(format!("{name} 期望 {expected}，实际 {actual}"));
+            }
+        }
+        for (class, expected) in machine.op_counts() {
+            let actual = self.class[class.code() as usize];
+            if actual != expected {
+                problems.push(format!("{} 期望 {expected}，实际 {actual}", class.text()));
+            }
+        }
+    }
+
+    fn report(&self) -> String {
+        format!(
+            "perf.cycles={} issued={} retired={} replay={} no_issue={}\n    \
+             no_warp={} pipe={} mem={} mixed={} flush={} drain={}\n    \
+             replay(dep/slot/fence)={}/{}/{} active_lanes={} fma_lanes={}\n    \
+             lsu_busy={} lds={} sts={} lds_replay={} sts_replay={}\n    \
+             l1(rd hit/miss)={}/{} wr={}/{} wb={}\n    \
+             axi(rd/wr txn)={}/{} beats={}/{} core_bytes={} bus_bytes={} \
+             axi_busy={} axi_stall={} axi_resp_wait={}",
+            self.cycles,
+            self.issued,
+            self.retired,
+            self.replay,
+            self.no_issue(),
+            self.stall_no_warp,
+            self.stall_pipe,
+            self.stall_mem,
+            self.stall_mixed,
+            self.flush_cycles,
+            self.drain_cycles,
+            self.replay_dep,
+            self.replay_slot,
+            self.replay_fence,
+            self.active_lanes,
+            self.fma_lanes,
+            self.lsu_busy,
+            self.lds_txn,
+            self.sts_txn,
+            self.lds_replay,
+            self.sts_replay,
+            self.l1_rd_hit,
+            self.l1_rd_miss,
+            self.l1_wr_hit,
+            self.l1_wr_miss,
+            self.l1_wb,
+            self.axi_rd_txn,
+            self.axi_wr_txn,
+            self.axi_rd_beats,
+            self.axi_wr_beats,
+            (self.axi_rd_beats + self.axi_wr_beats) * 8,
+            (self.axi_rd_txn + self.axi_wr_txn) * 64,
+            self.axi_busy,
+            self.axi_stall,
+            self.axi_resp_wait,
+        )
+    }
+
     /// IPC = 提交的指令数 / 周期数；一次都没跑就报 0。
     fn ipc(&self) -> f64 {
         if self.cycles == 0 {
@@ -374,67 +470,9 @@ fn run(case: &Case, args: &Args, shape: Option<&RtlShape>) -> Result<Outcome, Ve
 
     let mut problems = compare(&machine, &windows, &snapshot);
     let limited = machine.status != Status::Ok;
-    // 提交条数和 BAR 次数要和黄金模型对得上（报错用例的路径本来就不一样，不比）
-    if !limited {
-        if snapshot.perf.retired != machine.steps {
-            problems.push(format!(
-                "RTL 提交 {} 条指令，黄金模型执行了 {} 条",
-                snapshot.perf.retired, machine.steps
-            ));
-        }
-        if snapshot.perf.barriers != machine.barriers {
-            problems.push(format!(
-                "RTL 放行 {} 次 BAR，黄金模型 {} 次",
-                snapshot.perf.barriers, machine.barriers
-            ));
-        }
-        // 按指令类对拍：黄金模型的 op_counts 是对照组（和总数一样，属于语义检查）
-        let mut want_class = vec![0u64; OpClass::ALL.len()];
-        for (class, count) in machine.op_counts() {
-            want_class[class.code() as usize] = count;
-        }
-        for (index, want) in want_class.iter().enumerate() {
-            let actual = snapshot.perf.class.get(index).copied().unwrap_or(0);
-            if actual != *want {
-                problems.push(format!(
-                    "RTL 提交 {} 条 {}，黄金模型 {} 条",
-                    actual,
-                    OpClass::ALL[index].text(),
-                    want
-                ));
-            }
-        }
-    }
+    snapshot.perf.check(&machine, &mut problems);
     if problems.is_empty() {
-        let stats = args.stats.then(|| {
-            format!(
-                "issued={} retired={} replay={} no_issue={} no_warp={} lsu_busy={}\n    \
-                 lds={} sts={} lds_replay={} l1(hit/miss/wb)={}/{}/{} wr={}/{}\n    \
-                 axi(rd/wr txn)={}/{} beats={}/{} core_bytes={} bus_bytes={} stall={}",
-                snapshot.perf.issued,
-                snapshot.perf.retired,
-                snapshot.perf.replay,
-                snapshot.perf.no_issue(),
-                snapshot.perf.stall_no_warp,
-                snapshot.perf.lsu_busy,
-                snapshot.perf.lds_txn,
-                snapshot.perf.sts_txn,
-                snapshot.perf.lds_replay,
-                snapshot.perf.l1_rd_hit,
-                snapshot.perf.l1_rd_miss + snapshot.perf.l1_wr_miss,
-                snapshot.perf.l1_wb,
-                snapshot.perf.l1_wr_hit,
-                snapshot.perf.l1_wr_miss,
-                snapshot.perf.axi_rd_txn,
-                snapshot.perf.axi_wr_txn,
-                snapshot.perf.axi_rd_beats,
-                snapshot.perf.axi_wr_beats,
-                (snapshot.perf.axi_rd_beats + snapshot.perf.axi_wr_beats) * 8,
-                // 512-bit 主口：一笔事务搬一整行 64 B（见 design.md §8/§12.11）
-                (snapshot.perf.axi_rd_txn + snapshot.perf.axi_wr_txn) * 64,
-                snapshot.perf.axi_stall,
-            )
-        });
+        let stats = args.stats.then(|| snapshot.perf.report());
         Ok(Outcome::Pass {
             cycles: snapshot.cycles,
             ipc: snapshot.perf.ipc(),

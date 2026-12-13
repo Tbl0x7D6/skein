@@ -281,6 +281,11 @@ fn main() -> ExitCode {
             .map(|(class, value)| format!("{}={value}", class.text()))
             .collect();
         println!("ops: {}", counts.join(" "));
+        let w = &machine.work;
+        println!(
+            "active_lanes={} fma_lanes={} lds={} sts={} lds_replay={} sts_replay={}",
+            w.active_lanes, w.fma_lanes, w.lds_txn, w.sts_txn, w.lds_replay, w.sts_replay
+        );
     }
     if status == Status::Ok {
         ExitCode::SUCCESS

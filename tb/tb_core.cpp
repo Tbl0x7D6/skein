@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -63,32 +64,8 @@ constexpr uint8_t DBG_S4_WID = 0x28;
 constexpr uint8_t DBG_TRAP_VALID = 0x29;
 constexpr uint8_t DBG_TRAP_WID = 0x2A;
 constexpr uint8_t DBG_TRAP_PC = 0x2B;
-constexpr uint8_t DBG_PERF = 0x30;
-constexpr uint8_t DBG_CLASS = 0x44;
-
-/// 性能计数器的下标（和 rtl/perf/SK_perf.sv 一致）。
-constexpr int PERF_CYCLE = 0;
-constexpr int PERF_ISSUED = 1;
-constexpr int PERF_RETIRED = 2;
-constexpr int PERF_REPLAY = 3;
-constexpr int PERF_BARRIER = 4;
-constexpr int PERF_STALL_NO_WARP = 5;
-constexpr int PERF_LSU_BUSY = 6;
-constexpr int PERF_LDS_TXN = 7;
-constexpr int PERF_STS_TXN = 8;
-constexpr int PERF_LDS_REPLAY = 9;
-constexpr int PERF_AXI_RD_TXN = 10;
-constexpr int PERF_AXI_WR_TXN = 11;
-constexpr int PERF_AXI_RD_BEATS = 12;
-constexpr int PERF_AXI_WR_BEATS = 13;
-constexpr int PERF_AXI_STALL = 14;
-constexpr int PERF_L1_RD_HIT = 15;
-constexpr int PERF_L1_RD_MISS = 16;
-constexpr int PERF_L1_WR_HIT = 17;
-constexpr int PERF_L1_WR_MISS = 18;
-constexpr int PERF_L1_WB = 19;
-constexpr int NUM_PERF = 20;
-constexpr int NUM_CLASS = 15;
+using skein::PERF;
+using skein::NUM_CLASS;
 
 // 特殊寄存器编号，和 tools/src/isa.rs 的 Sreg 一致
 constexpr int SREG_TID = 0x00;
@@ -376,26 +353,9 @@ bool write_state(const Options& opt, const Shape& shape, uint32_t status, long c
     out << "  \"warpsz\": " << shape.warpsz << ",\n";
     out << "  \"nwarp\": " << shape.nwarp << ",\n";
     out << "  \"perf\": {";
-    out << "\"cycles\": " << perf[PERF_CYCLE]
-        << ", \"issued\": " << perf[PERF_ISSUED]
-        << ", \"retired\": " << perf[PERF_RETIRED]
-        << ", \"replay\": " << perf[PERF_REPLAY]
-        << ", \"barriers\": " << perf[PERF_BARRIER]
-        << ", \"stall_no_warp\": " << perf[PERF_STALL_NO_WARP]
-        << ", \"lsu_busy\": " << perf[PERF_LSU_BUSY]
-        << ", \"lds_txn\": " << perf[PERF_LDS_TXN]
-        << ", \"sts_txn\": " << perf[PERF_STS_TXN]
-        << ", \"lds_replay\": " << perf[PERF_LDS_REPLAY]
-        << ", \"axi_rd_txn\": " << perf[PERF_AXI_RD_TXN]
-        << ", \"axi_wr_txn\": " << perf[PERF_AXI_WR_TXN]
-        << ", \"axi_rd_beats\": " << perf[PERF_AXI_RD_BEATS]
-        << ", \"axi_wr_beats\": " << perf[PERF_AXI_WR_BEATS]
-        << ", \"axi_stall\": " << perf[PERF_AXI_STALL]
-        << ", \"l1_rd_hit\": " << perf[PERF_L1_RD_HIT]
-        << ", \"l1_rd_miss\": " << perf[PERF_L1_RD_MISS]
-        << ", \"l1_wr_hit\": " << perf[PERF_L1_WR_HIT]
-        << ", \"l1_wr_miss\": " << perf[PERF_L1_WR_MISS]
-        << ", \"l1_wb\": " << perf[PERF_L1_WB];
+    for (size_t i = 0; i < std::size(PERF); ++i) {
+        out << (i ? ", " : "") << '"' << PERF[i].name << "\": " << perf[i];
+    }
     out << ", \"class\": [";
     for (int i = 0; i < NUM_CLASS; i++) {
         out << (i ? ", " : "") << class_cnt[i];
@@ -718,13 +678,13 @@ int main(int argc, char** argv) {
     }
     dbg_wid = 0;
     dbg_lane = 0;
-    uint32_t perf[NUM_PERF] = {};
-    for (int i = 0; i < NUM_PERF; i++) {
-        perf[i] = dbg((uint8_t)(DBG_PERF + i));
+    uint32_t perf[std::size(PERF)] = {};
+    for (size_t i = 0; i < std::size(PERF); ++i) {
+        perf[i] = dbg(PERF[i].addr);
     }
     uint32_t class_cnt[NUM_CLASS] = {};
     for (int i = 0; i < NUM_CLASS; i++) {
-        class_cnt[i] = dbg((uint8_t)(DBG_CLASS + i));
+        class_cnt[i] = dbg((uint8_t)(skein::CLASS_BASE + i));
     }
     uint32_t status = axil_read(REG_STATUS);
     Trap trap;

@@ -17,7 +17,7 @@ constexpr Word CTRL = 0, GRID = 0x10, BLOCK = 0x14, PTR_A = 0x18;
 constexpr Word IMEM_ADDR = 0x38, IMEM_DATA = 0x3c, IMEM_WE = 0x40, STATUS = 0x44;
 constexpr Word DBG_ADDR = 0x4c, DBG_DATA = 0x54;
 constexpr Word OK = 0, BAD_INSN = 1, GMEM_OOB = 4, PC_OOB = 6, BAD_LAUNCH = 7;
-constexpr Word EXIT = 0x0400003a, NOP = 0x3a, BAD = 0x3b;
+constexpr Word EXIT = 0x0400003a, BAR = 0x0200003a, NOP = 0x3a, BAD = 0x3b;
 constexpr Word LOAD = 0x62, LOAD64 = 0x04000062;  // LDG r1,[r0] / [r0+64]
 constexpr Word STORE = 0x63, SET42 = 0x02a00050;  // STG [r0],r1 / ADDI r1,r0,42
 constexpr Word BASE16K = 0x004000d6;             // LUM r3,4
@@ -254,9 +254,14 @@ int main(int argc, char** argv) {
         mem.fail_r = true;
         b.run({LOAD, NOP, BAD, EXIT}, BAD_INSN);
         expect(b.debug(0x2b), 3, "trap PC");
+        check(b.debug(0x59) > 0, "没有记录异常排空");
+        expect(b.debug(0x5b), 100, "异常排空仍需等待 R");
+        expect(b.debug(0x58), 0, "异常不启动正常 flush");
         check(!mem.busy(), "读错误尚未返回");
         mem.fail_r = false;
         b.run({EXIT});
+        expect(b.debug(0x59), 0, "异常重启清零 drain_cycles");
+        expect(b.debug(0x5b), 0, "异常重启清零 axi_resp_wait");
     });
     test("四个 warp 报错后只启动一个 warp", [&] {
         b.write(BLOCK, 16);
@@ -270,6 +275,60 @@ int main(int argc, char** argv) {
         b.run({EXIT});
         expect(b.debug(0x2c), 0, "结束时的 flush 状态");
     });
+    test("性能计数 / 多 block 累加、冻结和重启清零", [&] {
+        // 单 warp：NOP、BAR、EXIT 在第 0、5、12 拍发射。11 拍放行，18 拍检测结束。
+        const Word flush = cached ? 258 : 2;
+        b.write(GRID, 2);
+        b.run({NOP, BAR, EXIT});
+        expect(b.debug(0x30), 2 * (19 + flush), "两轮核内周期");
+        expect(b.debug(0x31), 6, "issued");
+        expect(b.debug(0x32), 6, "retired");
+        expect(b.debug(0x33), 0, "replay");
+        expect(b.debug(0x34), 2, "barriers");
+        expect(b.debug(0x35), 4, "stall_no_warp");
+        expect(b.debug(0x53), 24, "active_lanes");
+        expect(b.debug(0x55), 28, "stall_pipe");
+        expect(b.debug(0x56), 0, "stall_mem");
+        expect(b.debug(0x57), 0, "stall_mixed");
+        expect(b.debug(0x58), 2 * flush, "flush_cycles");
+        expect(b.debug(0x30), 2 * (19 + flush), "done 后冻结");
+        b.write(GRID, 1);
+        b.run({EXIT});
+        expect(b.debug(0x30), 7 + flush, "新 launch 的核内周期");
+        expect(b.debug(0x53), 4, "新 launch 的 active_lanes");
+        expect(b.debug(0x58), flush, "新 launch 的 flush_cycles");
+        expect(b.debug(0x70), 0, "扫描地址高位不能别名到周期数");
+    });
+    for (bool aw_first : {false, true}) {
+        test(aw_first ? "性能计数 / AW 先到" : "性能计数 / W 先到", [&] {
+            mem.ar_stall = 7;
+            mem.aw_stall = aw_first ? 4 : 11;
+            mem.w_stall = aw_first ? 11 : 4;
+            mem.rd_delay = 3;
+            mem.wr_delay = 5;
+            constexpr Word LOAD64_R2 = 0x040000a2;
+            // 第二次读等请求槽，STORE 同时等 r1 和请求槽，优先归为数据依赖。
+            b.run({LOAD64_R2, LOAD, STORE, EXIT});
+            const Word reads = mode == "base" ? 8 : 2, writes = mode == "base" ? 4 : 1;
+            expect(mem.reads, reads, "外部读");
+            expect(mem.writes, writes, "外部写");
+            expect(b.debug(0x3a), reads, "axi_rd_txn");
+            expect(b.debug(0x3b), writes, "axi_wr_txn");
+            // 首笔 AR 等 7 拍。AW 和 W 同时受阻的 4 拍不能加两次。
+            const Word stall = 7 + 11, response = 3 * reads + 5 * writes;
+            expect(b.debug(0x5a), stall, "axi_stall");
+            expect(b.debug(0x5b), response, "axi_resp_wait");
+            // 每笔另有地址、响应和内部完成各一拍，加上 64 位拆包或组包。
+            const Word beats = (cached ? 8 : 1) * (reads + writes);
+            expect(b.debug(0x3e), (reads + writes) * 3 + beats + stall + response, "axi_busy");
+            expect(b.debug(0x5c), 1, "replay_dep");
+            expect(b.debug(0x5d), 1, "replay_slot");
+            expect(b.debug(0x5e), 1, "replay_fence");
+            expect(b.debug(0x31), 7, "4 条退休指令 + 3 次重发");
+            expect(b.debug(0x53), 16, "重发不计活跃 lane");
+            expect(b.debug(0x58), cached ? 258 + 2 + 8 + 3 + 11 + 5 : 2, "单脏行结束写回");
+        });
+    }
     test("短镜像不能执行旧镜像的尾部", [&] {
         b.run({NOP, EXIT});
         b.run({NOP}, PC_OOB);

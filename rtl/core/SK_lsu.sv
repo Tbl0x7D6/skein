@@ -71,7 +71,8 @@ module SK_lsu #(
     // 性能事件
     output logic                            ev_lds_txn_o,
     output logic                            ev_sts_txn_o,
-    output logic                            ev_lds_replay_o
+    output logic                            ev_lds_replay_o,
+    output logic                            ev_sts_replay_o
 );
 
     import SK_pkg::*;
@@ -270,7 +271,10 @@ module SK_lsu #(
 
     assign ev_lds_txn_o    = (svc_q == ST_SMEM_WAIT) && req_done && !cur_store;
     assign ev_sts_txn_o    = (svc_q == ST_SMEM_ISSUE) && req_done && cur_store;
-    assign ev_lds_replay_o = (svc_q == ST_SMEM_ROUND) && !cur_store && (rem_q != cur_mask);
+    // 从第二轮起每进 ROUND 一次计一次。WAIT 的写口背压和同址写去重都不多计。
+    wire extra_round = (svc_q == ST_SMEM_ROUND) && (rem_q != cur_mask);
+    assign ev_lds_replay_o = extra_round && !cur_store;
+    assign ev_sts_replay_o = extra_round &&  cur_store;
 
     // --- 顺序逻辑 ---
     always_ff @(posedge clk) begin

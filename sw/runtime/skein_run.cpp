@@ -14,7 +14,7 @@
 //!   AXI-Lite 通路；换成 xrt::ip 要另开 user-managed IP，v0.1 不做。）
 //!
 //! 用法：
-//!   ./skein_run --xclbin skein.xclbin --image build/sgemm64.bin --workload sgemm64
+//!   ./skein_run --xclbin skein.xclbin --image build/sgemm64.bin --workload sgemm64 --stats
 //!   ./skein_run --xclbin skein.xclbin --image build/vecadd.bin --workload vecadd
 //!   ./skein_run --xclbin skein.xclbin --smoke      # 只做寄存器读写 + 形状检查
 
@@ -78,6 +78,7 @@ struct Args {
     uint32_t block_dim = 16;
     uint32_t grid = 1;
     bool smoke = false;
+    bool stats = false;
 };
 
 [[noreturn]] void die(const std::string& message) {
@@ -103,6 +104,8 @@ Args parse_args(int argc, char** argv) {
             auto& dim = arg == "--bdim" ? args.block_dim : args.grid;
             if (!skein::parse_dim(next().c_str(), dim) || dim == 0)
                 die(arg + " 必须是 1 到 65535 的整数");
+        } else if (arg == "--stats") {
+            args.stats = true;
         } else if (arg == "--smoke") {
             args.smoke = true;
         } else {
@@ -170,12 +173,12 @@ class Runner {
         }
     }
 
-    void run(uint32_t grid, uint32_t block_dim, uint32_t arg0) {
+    void run(const Args& args, uint32_t arg0) {
         uint64_t base = bo_.address();
         write(REG_BASE_LO, (uint32_t)(base & 0xFFFFFFFFu));
         write(REG_BASE_HI, (uint32_t)(base >> 32));
-        write(REG_GRID, grid);
-        write(REG_BLOCK_DIM, block_dim);
+        write(REG_GRID, args.grid);
+        write(REG_BLOCK_DIM, args.block_dim);
         write(REG_PTR_A, PTR_A);
         write(REG_PTR_B, PTR_B);
         write(REG_PTR_C, PTR_C);
@@ -197,6 +200,12 @@ class Runner {
         }
         std::printf("跑完：cycles=%u retired=%u\n", dbg(DBG_PERF_CYCLE),
                     dbg(DBG_PERF_RETIRED));
+        if (args.stats) {
+            // 成功结束至少要握手一次 flush，旧镜像没有扩展计数器。
+            if (!dbg(0x58)) die("--stats 需要带 R3 计数器的镜像");
+            for (const auto& field : skein::PERF)
+                std::printf("%s=%u\n", field.name, dbg(field.addr));
+        }
     }
 
     template <typename T>
@@ -232,7 +241,7 @@ int run_vecadd(Runner& runner, const Args& args) {
         mem[PTR_C / 4 + i] = SENTINEL;
     }
     runner.sync_to_device();
-    runner.run(args.grid, args.block_dim, N);
+    runner.run(args, N);
     runner.sync_from_device();
     int bad = 0;
     for (uint32_t i = 0; i < N; i++) {
@@ -256,7 +265,7 @@ int run_sgemm64(Runner& runner, const Args& args) {
         mem[PTR_C / 4 + i] = SENTINEL;
     }
     runner.sync_to_device();
-    runner.run(args.grid, args.block_dim, N);
+    runner.run(args, N);
     runner.sync_from_device();
     int bad = 0;
     for (uint32_t i = 0; i < N; i++) {

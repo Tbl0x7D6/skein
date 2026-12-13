@@ -79,12 +79,48 @@ pub struct Warp {
     pub state: WarpState,
 }
 
+/// 不依赖调度和延迟的工作量。bank 数按硬件约定等于每 warp 的 lane 数。
+#[derive(Debug, Default)]
+pub struct Work {
+    pub active_lanes: u64,
+    pub fma_lanes: u64,
+    pub lds_txn: u64,
+    pub sts_txn: u64,
+    pub lds_replay: u64,
+    pub sts_replay: u64,
+}
+
+impl Work {
+    // 每个 bank 一轮服务一个不同的字。同址读广播，写去重，均只占一个字。
+    // 直接取各 bank 的最大字数，不模拟 RTL 的优先级、轮次选择或写回等待。
+    fn shared(&mut self, store: bool, banks: usize, addrs: &[(usize, usize)]) {
+        if addrs.is_empty() {
+            return;
+        }
+        let mut words = [0u64; 32];
+        for (i, &(_, addr)) in addrs.iter().enumerate() {
+            if !addrs[..i].iter().any(|&(_, prev)| prev == addr) {
+                words[addr / WORD_BYTES as usize % banks] += 1;
+            }
+        }
+        let extra = words[..banks].iter().max().unwrap() - 1;
+        if store {
+            self.sts_txn += 1;
+            self.sts_replay += extra;
+        } else {
+            self.lds_txn += 1;
+            self.lds_replay += extra;
+        }
+    }
+}
+
 pub struct Machine {
     pub imem: Vec<u32>,
     pub warps: Vec<Warp>,
     pub status: Status,
     pub steps: u64,
     pub barriers: u64,
+    pub work: Work,
     /// 出错时停在哪：`(wid, pc)`。`STATUS` 和这个 PC 是错误路径的契约
     /// （docs/design.md §5.5）；正常结束是 `None`。
     pub fault: Option<(usize, usize)>,
@@ -134,6 +170,7 @@ impl Machine {
             status: Status::Ok,
             steps: 0,
             barriers: 0,
+            work: Work::default(),
             fault: None,
             counts: vec![0; OpClass::ALL.len()],
             cur_wid: None,
@@ -212,6 +249,7 @@ impl Machine {
         self.status = Status::Ok;
         self.steps = 0;
         self.barriers = 0;
+        self.work = Work::default();
         self.counts.fill(0);
         self.limit_hit = false;
         self.cur_wid = None;
@@ -312,18 +350,19 @@ impl Machine {
         }
     }
 
-    /// 受 `M` 和 `@p` 门控的活跃 lane；`SEL` 的 pred 字段是操作数，不是门控。
-    fn lanes(&self, wid: usize, insn: &Insn, gate: bool) -> Vec<usize> {
-        let index = if gate { insn.pred_index() } else { None };
-        let inverted = gate && insn.pred_inverted();
-        let warp = &self.warps[wid];
-        (0..self.warpsz)
-            .filter(|&lane| (warp.m >> lane) & 1 == 1)
-            .filter(|&lane| match index {
-                Some(index) => warp.pred[lane][index as usize] != inverted,
-                None => true,
-            })
-            .collect()
+    /// 本指令修改 M 和谓词之前取快照。SEL 的谓词参与选值，不是门控。
+    fn active_mask(&self, wid: usize, insn: &Insn) -> u32 {
+        let m = self.warps[wid].m;
+        let gated = matches!(insn.op, OP_RALU | OP_SHFL | OP_SREAD)
+            || is_cmp_op(insn.op)
+            || is_ri_op(insn.op);
+        if gated {
+            if let Some(index) = insn.pred_index() {
+                let pred = self.pred_word(wid, index);
+                return m & if insn.pred_inverted() { !pred } else { pred };
+            }
+        }
+        m
     }
 
     /// 每 lane 的谓词拼成一个 mask 值。
@@ -369,12 +408,18 @@ impl Machine {
         if insn.has_reserved_fields() {
             return self.fail(Status::BadInsn);
         }
+        let active = self.active_mask(wid, insn);
+        let lanes = (0..self.warpsz).filter(|&lane| (active >> lane) & 1 != 0);
+        self.work.active_lanes += u64::from(active.count_ones());
         match insn.op {
             OP_RALU => {
                 let Some(op) = Ralu::from_code(insn.func) else {
                     return self.fail(Status::BadInsn);
                 };
-                for lane in self.lanes(wid, insn, true) {
+                if op == Ralu::Fma {
+                    self.work.fma_lanes += u64::from(active.count_ones());
+                }
+                for lane in lanes {
                     let acc = self.warps[wid].gpr[lane][insn.rd as usize];
                     let a = self.warps[wid].gpr[lane][insn.ra as usize];
                     let b = self.warps[wid].gpr[lane][insn.rb as usize];
@@ -389,7 +434,7 @@ impl Machine {
                 if insn.rd as usize >= NUM_PRED {
                     return self.fail(Status::BadInsn);
                 }
-                for lane in self.lanes(wid, insn, true) {
+                for lane in lanes {
                     let a = self.warps[wid].gpr[lane][insn.ra as usize];
                     let b = self.warps[wid].gpr[lane][insn.rb as usize];
                     let value = cmp_exec(cond, a, b);
@@ -406,7 +451,7 @@ impl Machine {
                 let Some(index) = insn.pred_index() else {
                     return self.fail(Status::BadInsn);
                 };
-                for lane in self.lanes(wid, insn, false) {
+                for lane in lanes {
                     let pred = self.warps[wid].pred[lane][index as usize];
                     let (ra, rb) = (insn.ra as usize, insn.rb as usize);
                     let value = if pred {
@@ -418,7 +463,7 @@ impl Machine {
                 }
             }
             OP_ADDI | OP_ANDI | OP_ORI | OP_SHLI | OP_SLTI | OP_LUI | OP_LUM => {
-                for lane in self.lanes(wid, insn, true) {
+                for lane in lanes {
                     let a = self.warps[wid].gpr[lane][insn.ra as usize];
                     let value = imm_exec(insn, a);
                     self.wb(wid, lane, insn.rd, value);
@@ -430,7 +475,7 @@ impl Machine {
                 } else {
                     Space::Gmem
                 };
-                let Some(addrs) = self.active_addrs(wid, insn, space) else {
+                let Some(addrs) = self.active_addrs(wid, insn, space, lanes) else {
                     return;
                 };
                 for (lane, addr) in addrs {
@@ -444,7 +489,7 @@ impl Machine {
                 } else {
                     Space::Gmem
                 };
-                let Some(addrs) = self.active_addrs(wid, insn, space) else {
+                let Some(addrs) = self.active_addrs(wid, insn, space, lanes) else {
                     return;
                 };
                 for (lane, addr) in addrs {
@@ -472,7 +517,7 @@ impl Machine {
                 let Some(sreg) = Sreg::from_code(insn.ra) else {
                     return self.fail(Status::BadInsn);
                 };
-                for lane in self.lanes(wid, insn, true) {
+                for lane in lanes {
                     let value = self.read_sreg(wid, lane, sreg);
                     self.wb(wid, lane, insn.rd, value);
                 }
@@ -481,7 +526,6 @@ impl Machine {
                 let Some(mode) = Shfl::from_code(insn.func) else {
                     return self.fail(Status::BadInsn);
                 };
-                let lanes = self.lanes(wid, insn, true);
                 let n = self.warpsz;
                 let m = self.warps[wid].m;
                 let (rd, rb) = (insn.rd as usize, insn.rb as usize);
@@ -534,9 +578,10 @@ impl Machine {
         wid: usize,
         insn: &Insn,
         space: Space,
+        lanes: impl Iterator<Item = usize>,
     ) -> Option<Vec<(usize, usize)>> {
         let mut addrs = Vec::new();
-        for lane in self.lanes(wid, insn, true) {
+        for lane in lanes {
             let addr =
                 self.warps[wid].gpr[lane][insn.ra as usize] as i64 + insn.imm_signed() as i64;
             if addr % WORD_BYTES as i64 != 0 {
@@ -550,6 +595,9 @@ impl Machine {
                 return None;
             }
             addrs.push((lane, addr as usize));
+        }
+        if space == Space::Smem {
+            self.work.shared(insn.op == OP_STS, self.warpsz, &addrs);
         }
         Some(addrs)
     }
@@ -660,6 +708,11 @@ impl Machine {
         }
         out.push_str(&format!("  \"steps\": {},\n", self.steps));
         out.push_str(&format!("  \"barriers\": {},\n", self.barriers));
+        out.push_str(&format!(
+            "  \"active_lanes\": {},\n",
+            self.work.active_lanes
+        ));
+        out.push_str(&format!("  \"fma_lanes\": {},\n", self.work.fma_lanes));
         out.push_str(&format!("  \"grid\": {},\n", self.grid));
         out.push_str(&format!("  \"bid\": {},\n", self.bid));
         out.push_str(&format!("  \"warpsz\": {},\n", self.warpsz));

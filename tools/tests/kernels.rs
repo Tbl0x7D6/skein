@@ -145,6 +145,21 @@ fn gmem(machine: &Machine, addr: u32, words: usize) -> Vec<u32> {
 }
 
 #[test]
+fn masked_work_counts_only_active_lanes_and_nonempty_shared_requests() {
+    let (_, m) = run_case("directed/perf_mask");
+    assert_eq!(m.status, Status::Ok);
+    assert_eq!(m.steps, 16);
+    assert_eq!(m.work.active_lanes, 40);
+    assert_eq!(m.work.fma_lanes, 4);
+    assert_eq!((m.count(OpClass::Lds), m.count(OpClass::Sts)), (2, 2));
+    assert_eq!((m.work.lds_txn, m.work.sts_txn), (1, 1));
+    assert_eq!((m.work.lds_replay, m.work.sts_replay), (1, 1));
+    assert_eq!(gprs(&m, 4, 0), [2, 2, 0, 0]);
+    assert_eq!(gprs(&m, 5, 0), [4; 4]);
+    assert_eq!(gprs(&m, 8, 0), [2, 2, 0, 0]);
+}
+
+#[test]
 fn masked_fma_starts_each_block_with_clean_registers() {
     let (_, machine) = run_case("directed/regfile");
     assert_eq!(machine.status, Status::Ok);

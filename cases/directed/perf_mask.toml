@@ -1,0 +1,12 @@
+program = "perf_mask.s"
+warpsz = 4
+nwarp = 1
+block_dim = 4
+
+[[check]]
+space = "smem"
+addr = 0
+words = 5
+
+[expect]
+status = "OK"
