@@ -1,0 +1,19 @@
+program = "mixed.s"
+warpsz = 4
+nwarp = 4
+block_dim = 16
+
+[[init]]
+space = "gmem"
+addr = 0
+gen = "vecadd_a"
+args = { n = 8192 }
+
+[[init]]
+space = "smem"
+addr = 0
+gen = "vecadd_b"
+args = { n = 8192 }
+
+[expect]
+status = "OK"

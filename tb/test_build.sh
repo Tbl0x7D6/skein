@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-cp -R Makefile rtl tb syn "$tmp/"
+cp -R Makefile rtl tb syn cases "$tmp/"
 mkdir -p "$tmp/sw/runtime" "$tmp/bin"
 cp sw/runtime/skein_abi.h "$tmp/sw/runtime/"
 cd "$tmp"
@@ -25,6 +25,20 @@ printf '#!/bin/sh\nexit "${BUILD_RC:-0}"\n' > bin/verilator
 chmod +x bin/verilator
 if BUILD_RC=1 make m5 CARGO=true >compile.log 2>&1; then echo 'm5 漏报构建失败'; exit 1; fi
 if make m5 CARGO=false >case.log 2>&1; then echo 'm5 漏报用例失败'; exit 1; fi
+
+# 失败或返回成功却没有生成新的快照，都不能沿用旧的报告。
+mkdir -p build/bench/random/sgemm64
+touch build/bench/{report.md,report.csv}
+if BUILD_RC=1 make -W rtl/SK_config.vh bench CARGO=true >compile.log 2>&1; then echo 'bench 漏报构建失败'; exit 1; fi
+test ! -e build/bench/report.md
+test ! -e build/bench/report.csv
+for cargo in false true; do
+    touch build/bench/{report.md,report.csv,random/sgemm64/state.json}
+    if make bench CARGO="$cargo" >bench.log 2>&1; then echo "bench 漏报 $cargo"; exit 1; fi
+    test ! -e build/bench/report.md
+    test ! -e build/bench/report.csv
+    test ! -e build/bench/random/sgemm64/state.json
+done
 
 cat > bin/vivado <<'PY'
 #!/usr/bin/env python3

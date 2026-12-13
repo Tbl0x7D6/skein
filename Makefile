@@ -28,7 +28,7 @@ CASES    ?= cases
 CASE     ?=
 WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
-.PHONY: help asm sim test lint rtl-lint rtl-sim regfile protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare regress clean
+.PHONY: help asm sim test lint rtl-lint rtl-sim regfile protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare bench bench-prepare regress clean
 
 help:
 	@echo "make asm [SRC=...]   汇编 kernel 到 $(BUILD)/<kernel>.bin"
@@ -45,8 +45,9 @@ help:
 	@echo "make synth           SK_core 按 lane 数扫综合（SYN_LANES=\"4 8 16\"），报告在 $(BUILD)/syn/"
 	@echo "make impl            U250 SK_afu 独立布局布线，IMPL_SHAPES=\"$(IMPL_SHAPES)\" IMPL_PERIOD=$(IMPL_PERIOD) ns"
 	@echo "make m5              跑 M5 对照（base/coal/full 三种配置），报告在 $(BUILD)/m5/report.txt"
+	@echo "make bench           4×4 固定工作量、AXI 0/20/80 拍和随机矩阵，报告在 $(BUILD)/bench/"
 	@echo "make build-check     检查构建依赖、失败退出码和打包脚本，无需 Vivado"
-	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + protocol + shapes + build-check"
+	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + protocol + shapes + bench + build-check"
 	@echo "make clean           清理构建产物"
 
 $(BUILD):
@@ -163,10 +164,17 @@ shapes: $(RTL_TB) $(foreach s,$(EXTRA_SHAPES),$(BUILD)/obj_$(s)/tb_core)
 	CARGO=$(CARGO) python3 tb/test_shapes.py $(BUILD)/shapes 4x4=$(RTL_TB) \
 	    $(foreach s,$(EXTRA_SHAPES),$(s)=$(BUILD)/obj_$(s)/tb_core)
 
+# R3 的生成程序、输入和快照都进构建目录，保持 M5 原先的两项对照不变。
+bench-prepare:
+	@rm -f $(BUILD)/bench/report.md $(BUILD)/bench/report.csv
+
+bench: bench-prepare $(RTL_TB)
+	CARGO=$(CARGO) python3 cases/bench/run.py --rtl-tb $(RTL_TB) --out $(BUILD)/bench
+
 build-check:
 	bash tb/test_build.sh
 
-regress: lint test rtl-lint rtl-sim regfile protocol shapes build-check
+regress: lint test rtl-lint rtl-sim regfile protocol shapes bench build-check
 
 clean:
 	rm -rf $(BUILD) obj_dir tools/target
