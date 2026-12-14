@@ -46,6 +46,22 @@ proc report_fetch_paths {} {
     }
 }
 
+proc report_lsu_paths {} {
+    # 分开看队列和分轮状态、BRAM 入口、同步返回、完成信号唤醒调度的时序。
+    set core [get_cells -hierarchical -filter {NAME =~ */u_core/* && IS_SEQUENTIAL}]
+    set lsu [get_cells -hierarchical -filter {NAME =~ */u_lsu/* && IS_SEQUENTIAL}]
+    set smem [get_cells -hierarchical -filter {NAME =~ */u_smem/* && REF_NAME =~ RAMB*}]
+    set wait [get_cells -hierarchical -filter {NAME =~ */u_core/warp_wait_reg* && IS_SEQUENTIAL}]
+    report_timing -from $core -to $lsu -max_paths 5 -file lsu.rpt
+    if {[llength $smem]} {
+        report_timing -from $core -to $smem -max_paths 5 -file smem_in.rpt
+        report_timing -from $smem -to $core -max_paths 5 -file smem_out.rpt
+    }
+    if {[llength $wait]} {
+        report_timing -to $wait -max_paths 5 -file warp_wait.rpt
+    }
+}
+
 proc implement {shape period sources} {
     if {[llength $sources] < 2 || ![regexp {^([1-9][0-9]*)x([1-9][0-9]*)$} $shape -> lanes warps]
         || ![regexp {^[0-9]+(\.[0-9]+)?$} $period] || $period <= 0} {
@@ -97,6 +113,7 @@ proc implement {shape period sources} {
     report_utilization -cells $bank -file regfile_util.rpt
     report_regfile_paths
     report_fetch_paths
+    report_lsu_paths
 
     set summary "SK_afu $part $shape $period ns Vivado [version -short]"
     foreach {scope rpt} {AFU route_util.rpt RF regfile_util.rpt} {
