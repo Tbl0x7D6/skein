@@ -5,7 +5,7 @@ module tb_protocol_checks (
     input logic [3:0] status_o,
     input logic l1_flush, l1_flush_busy, l1_flush_done,
     input logic coalescer_busy, axi_busy, c2l_ready, c2l_valid,
-    input logic f1_valid_q, f2_valid_q, ifid_valid_q, idex_valid_q, exwb_valid_q,
+    input logic f1_valid_q, ifid_valid_q, idex_valid_q, exwb_valid_q,
     input logic m_axi_arvalid_o, m_axi_arready_i, m_axi_awvalid_o, m_axi_awready_i,
     input logic m_axi_wvalid_o, m_axi_wready_i,
     input logic [63:0] m_axi_araddr_o, m_axi_awaddr_o, m_axi_wstrb_o,
@@ -29,7 +29,7 @@ module tb_protocol_checks (
                 assert (requested == completed);
                 assert ((status_o != SK_pkg::SK_STATUS_OK) || completed);
                 assert (!(coalescer_busy || axi_busy || l1_flush_busy));
-                assert (!(f1_valid_q || f2_valid_q || ifid_valid_q || idex_valid_q || exwb_valid_q));
+                assert (!(f1_valid_q || ifid_valid_q || idex_valid_q || exwb_valid_q));
             end
         end
     end

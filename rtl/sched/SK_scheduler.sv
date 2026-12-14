@@ -1,9 +1,8 @@
 //! warp 调度器：轮询发射 + warp 状态机（RUN / BAR / DONE）。
 //!
-//! 每条 warp 每次只能有一条指令在流水里（`busy_i`），所以发射间隔至少 4 拍；这正好
-//! 让"寄存器堆写在下一次读之前落地"，不需要前递。没准备好的 warp 直接跳过，别的
-//! warp 继续发——这里是多 warp 藏延迟的唯一入口。`WARPS` 取 2 的幂（本设计固定 4），
-//! 轮询指针加一就自然回绕。
+//! 普通指令执行后释放 busy，允许同一 warp 在提交当拍再次发射，间隔至少 4 拍。
+//! BAR/EXIT 保持 busy 到提交。跳过未就绪的 warp，用其他 warp 的工作隐藏等待。
+//! `WARPS` 取 2 的幂，轮询指针加一就自然回绕。
 
 module SK_scheduler #(
     parameter int WARPS  = 4,
@@ -15,7 +14,7 @@ module SK_scheduler #(
     // 这个 block 起来几条 warp：要比 WARP_W 宽一位，"4 条全起来"才表达得出来
     input  logic [WARP_W:0]         active_warps_i,
     // 每条 warp 能不能发
-    input  logic [WARPS-1:0]        busy_i,           // 指令还在 S2..S4
+    input  logic [WARPS-1:0]        busy_i,           // 核未运行或该 warp 有在途指令阻止发射
     input  logic [WARPS-1:0]        wait_i,           // 重发过，等自己的访存排空
     // 提交级的动作
     input  logic [WARPS-1:0]        arrive_bar_i,

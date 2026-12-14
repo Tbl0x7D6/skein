@@ -271,30 +271,55 @@ int main(int argc, char** argv) {
         expect(b.debug(0x29), 0, "trap valid");
         expect(b.debug(0x32), 1, "retired");
     });
+    test("W3 的分支重发、屏障等待和异常重启", [&] {
+        // W0..2 跳到 PC 6 等屏障。W3 等 LDG 数据，重发 PC 4 的分支。
+        const std::vector<Word> code = {
+            0x00001079, 0xffd00850, 0x00001871,  // SREAD r1,S_WID / ADDI r1,r1,-3 / BRNZ r1,+3
+            0x000000a2, 0x000008b1, BAD,        // LDG r2,[r0] / BRNZ r2,+1 / 非法指令
+            BAR, EXIT
+        };
+        b.write(BLOCK, 16);
+        mem.rd_delay = 60;
+        mem.words[0] = 0;
+        b.run(code, BAD_INSN);
+        expect(b.debug(0x29), 1, "trap valid");
+        expect(b.debug(0x2a), 3, "trap warp");
+        expect(b.debug(0x2b), 6, "非法指令的下一 PC");
+        expect(b.debug(0x5c), 1, "分支等待 r2");
+        expect(b.debug(0x34), 0, "未到齐不能放行");
+
+        mem.words[0] = 1;
+        b.run(code);
+        expect(b.debug(0x29), 0, "重启清除 trap");
+        expect(b.debug(0x34), 1, "四个 warp 只放行一次");
+        expect(b.debug(0x5c), 1, "重启后分支仍需重发");
+        expect(b.debug(0x32), 22, "三个 warp 各退休 5 条，W3 退休 7 条");
+        expect(b.debug(0x31), 23, "仅多发一次分支");
+    });
     test("仅 EXIT", [&] {
         b.run({EXIT});
         expect(b.debug(0x2c), 0, "结束时的 flush 状态");
     });
     test("性能计数 / 多 block 累加、冻结和重启清零", [&] {
-        // 单 warp：NOP、BAR、EXIT 在第 0、5、12 拍发射。11 拍放行，18 拍检测结束。
+        // 单 warp：NOP、BAR、EXIT 在第 0、4、10 拍发射。9 拍放行，15 拍检测结束。
         const Word flush = cached ? 258 : 2;
         b.write(GRID, 2);
         b.run({NOP, BAR, EXIT});
-        expect(b.debug(0x30), 2 * (19 + flush), "两轮核内周期");
+        expect(b.debug(0x30), 2 * (16 + flush), "两轮核内周期");
         expect(b.debug(0x31), 6, "issued");
         expect(b.debug(0x32), 6, "retired");
         expect(b.debug(0x33), 0, "replay");
         expect(b.debug(0x34), 2, "barriers");
         expect(b.debug(0x35), 4, "stall_no_warp");
         expect(b.debug(0x53), 24, "active_lanes");
-        expect(b.debug(0x55), 28, "stall_pipe");
+        expect(b.debug(0x55), 22, "stall_pipe");
         expect(b.debug(0x56), 0, "stall_mem");
         expect(b.debug(0x57), 0, "stall_mixed");
         expect(b.debug(0x58), 2 * flush, "flush_cycles");
-        expect(b.debug(0x30), 2 * (19 + flush), "done 后冻结");
+        expect(b.debug(0x30), 2 * (16 + flush), "done 后冻结");
         b.write(GRID, 1);
         b.run({EXIT});
-        expect(b.debug(0x30), 7 + flush, "新 launch 的核内周期");
+        expect(b.debug(0x30), 6 + flush, "新 launch 的核内周期");
         expect(b.debug(0x53), 4, "新 launch 的 active_lanes");
         expect(b.debug(0x58), flush, "新 launch 的 flush_cycles");
         expect(b.debug(0x70), 0, "扫描地址高位不能别名到周期数");

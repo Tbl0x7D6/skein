@@ -1,21 +1,21 @@
-//! P3 的核：1 个 block × `SK_NUM_WARPS` 条 warp × `SK_NUM_LANES` 个 lane，5 级流水。
+//! 1 个 block × `SK_NUM_WARPS` 条 warp × `SK_NUM_LANES` 个 lane，5 级流水。
 //!
 //! | 级 | 干什么 |
 //! |----|--------|
-//! | S1 调度 | `SK_scheduler` 轮询挑一条能发的 warp，把 PC 存进取指请求寄存器 |
-//! | S2 取指 | BRAM 一拍后出指令，连同它的 PC/wid 落到 IF/ID（含取指越界标志） |
+//! | S1 调度 | 轮询挑选 warp，PC 直接送同步 IMEM，同时寄存 valid、PC 和 wid |
+//! | S2 取指 | 将 IMEM 的指令和越界标志与上一拍的标签一起送入 IF/ID |
 //! | S3 译码 | 译码、组合读寄存器堆、读该 warp 的 M/谓词快照；scoreboard 查冒险，冲突就重发 |
 //! | S4 执行 | ALU / 访存地址 / 分支判定 / mask / SHFL / VOTE；访存请求在这里进 `SK_lsu` |
 //! | S5 提交 | 写寄存器堆、写谓词、写 M；改 warp 状态（BAR / EXIT） |
 //!
-//! 每条 warp 最多一条指令在流水里（`warp_busy`）：发射后要等 4 拍才能再发，正好让
-//! 寄存器堆的写在下一次读之前落地，因此不需要前递，也不会在中途卡住某一级。所有可能
-//! 卡住的情况（读没回来的 load 目标寄存器、访存槽还占着、BAR/EXIT 前没排空）都在 S3
-//! 查出来重发（`replay`），改成别的 warp 继续走。
+//! 普通指令从第 0 拍发射到第 3 拍执行后释放 `warp_busy`。第 4 拍可以一边提交、
+//! 一边为同一 warp 发射下一条。新指令第 6 拍才读寄存器，不需要前递。分支在 S4
+//! 确定下一 PC，BAR/EXIT 要保持 busy 到 S5。S3 遇到 load 依赖、访存槽被占用或
+//! BAR/EXIT 之前访存未排空时丢弃本次译码，回退 PC，等待排空后重发（`replay`）。
 //!
 //! 访存是非阻塞的：请求进 `SK_lsu` 的 per-warp 槽，之后流水线不等它——`LDG/LDS` 的
 //! 目标寄存器进 scoreboard（`SK_scoreboard`），`STG/STS` 是 posted write，`EXIT`/`BAR`
-//! 之前必须排空。访存占 `SK_NUM_LANES` 拍（一拍一条 lane），P5 的合并器针对它。
+//! 之前必须排空。共享访存按 bank 分轮，全局访存由合并器按行分组。
 //!
 //! 出错（访存出错 / 取指越界 / BAD_INSN / BAR 不完整）就停整台核：`STATUS` 和停下来
 //! 的 PC 是契约，其余架构状态不作为保证（docs/design.md §5.5）。
@@ -138,7 +138,7 @@ module SK_core #(
     // --- 调度 ---
     logic                 issue_valid;
     logic [WARP_W-1:0]    issue_wid;
-    logic [NUM_WARPS-1:0] warp_busy;      // 指令还在 S2..S4
+    logic [NUM_WARPS-1:0] warp_busy;      // S2..S4 在途，BAR/EXIT 延续到 S5
     logic [NUM_WARPS-1:0] warp_wait;      // 重发过，等自己的访存排空
     logic [NUM_WARPS-1:0] warp_pend;      // scoreboard 里有寄存器在等 load 的数据
     logic [NUM_WARPS-1:0] warp_lsu_busy;  // 访存请求槽还占着
@@ -178,15 +178,11 @@ module SK_core #(
     );
 
     // --- S1 调度 / S2 取指 ---
-    // 取指用两级寄存器：`f1` 是 BRAM 的读地址（寄存输出对 BRAM 友好），`f2` 是它的
-    // 延迟副本——BRAM 下一拍才出数据，指令回来时要和它的 PC 对齐，不然会错一拍。
+    // IMEM 在发射沿采样 fetch_pc。f1 与 RAM 并行延迟一拍，只给返回值配标签。
     logic [15:0] fetch_pc;
     logic        f1_valid_q;
     logic [WARP_W-1:0] f1_wid_q;
     logic [15:0] f1_pc_q;
-    logic        f2_valid_q;
-    logic [WARP_W-1:0] f2_wid_q;
-    logic [15:0] f2_pc_q;
     logic [31:0] insn_f;
     logic        pc_oob_f;
     logic        ifid_valid_q;
@@ -199,7 +195,7 @@ module SK_core #(
 
     SK_imem #(.DEPTH(IMEM_DEPTH)) u_imem (
         .clk       (clk),
-        .pc_i      (f1_pc_q),
+        .pc_i      (fetch_pc),
         .words_i   (imem_words_i),
         .insn_o    (insn_f),
         .pc_oob_o  (pc_oob_f),
@@ -919,7 +915,6 @@ module SK_core #(
             warp_busy    <= '0;
             warp_wait    <= '0;
             f1_valid_q   <= 1'b0;
-            f2_valid_q   <= 1'b0;
             ifid_valid_q <= 1'b0;
             idex_valid_q <= 1'b0;
             exwb_valid_q <= 1'b0;
@@ -941,7 +936,6 @@ module SK_core #(
                         warp_busy <= '0;
                         warp_wait <= '0;
                         f1_valid_q   <= 1'b0;
-                        f2_valid_q   <= 1'b0;
                         ifid_valid_q <= 1'b0;
                         idex_valid_q <= 1'b0;
                         exwb_valid_q <= 1'b0;
@@ -980,29 +974,22 @@ module SK_core #(
                             trap_pc_q  <= exwb_npc_q;
                         end
                         f1_valid_q   <= 1'b0;
-                        f2_valid_q   <= 1'b0;
                         ifid_valid_q <= 1'b0;
                         idex_valid_q <= 1'b0;
                         exwb_valid_q <= 1'b0;
                     end else begin
-                        // S1 → 取指请求（下一拍给 BRAM 出地址）
                         f1_valid_q <= issue_valid;
                         f1_wid_q   <= issue_wid;
                         f1_pc_q    <= fetch_pc;
 
-                        // 取指请求的延迟副本：和 BRAM 这一拍吐出来的指令对齐
-                        f2_valid_q <= f1_valid_q;
-                        f2_wid_q   <= f1_wid_q;
-                        f2_pc_q    <= f1_pc_q;
-
-                        // S2 → S3：BRAM 出的是 f2 那条指令，PC 和它一起进 IF/ID
-                        ifid_valid_q <= f2_valid_q;
-                        ifid_wid_q   <= f2_wid_q;
-                        ifid_pc_q    <= f2_pc_q;
+                        // S2 → S3：寄存 RAM 返回值，隔开取指和译码、读寄存器堆的路径。
+                        ifid_valid_q <= f1_valid_q;
+                        ifid_wid_q   <= f1_wid_q;
+                        ifid_pc_q    <= f1_pc_q;
                         ifid_insn_q  <= insn_f;
                         ifid_oob_q   <= pc_oob_f;
 
-                        // S2 → S3：译码级发现冒险就丢成空泡，warp 的 PC 回退去重发
+                        // S3 → S4：译码级发现冒险就丢成空泡，warp 的 PC 回退去重发
                         idex_valid_q <= ifid_valid_q && !replay;
                         idex_wid_q   <= ifid_wid_q;
                         idex_pc_q    <= ifid_pc_q;
@@ -1024,7 +1011,7 @@ module SK_core #(
                         idex_m_q     <= m_snap;
                         idex_pred_q  <= pred_snap;
 
-                        // S3 → S4
+                        // S4 → S5
                         exwb_valid_q    <= idex_valid_q;
                         exwb_wid_q      <= idex_wid_q;
                         exwb_rd_q       <= idex_ctrl_q.rd[GPR_W-1:0];

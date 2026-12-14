@@ -38,8 +38,16 @@ module tb_top (
     input  logic [7:0]  rd_lat_i,
     input  logic [7:0]  wr_lat_i,
     // ---- AXI 从机的地址空间基址（和主机写进 GMEM_BASE 的值一致）----
-    input  logic [63:0] addr_base_i
+    input  logic [63:0] addr_base_i,
+    // 逐拍观察发射，仅读取信号，不经 AXI-Lite 轮询。
+    output logic        issue_valid_o,
+    output logic [7:0]  issue_wid_o,
+    output logic [15:0] issue_pc_o
 );
+
+    assign issue_valid_o = u_top.u_core.issue_valid;
+    assign issue_wid_o   = 8'(u_top.u_core.issue_wid);
+    assign issue_pc_o    = u_top.u_core.fetch_pc;
 
     // AXI4-Lite：主机 ↔ SK_top
     logic        axil_awvalid, axil_awready, axil_wvalid, axil_wready;

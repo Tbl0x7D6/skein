@@ -15,7 +15,7 @@
 //!           [--gmem-init ADDR FILE]... [--smem-init ADDR FILE]...
 //!           [--mem-window SPACE ADDR WORDS]... [--max-cycles N] [--trace]
 //!           [--axi-rd-latency N] [--axi-wr-latency N]
-//!           [--dump-state <file>] [--dump-wave <file.fst>]
+//!           [--dump-state <file>] [--dump-wave <file.fst>] [--dump-issue <file.csv>]
 //!   tb_core --print-shape                      # 只打印核的形状，不跑
 //!
 //! 形状来自控制寄存器的 SHAPE（就是核的 `shape_o`）：warp 大小 `SK_NUM_LANES`、
@@ -152,6 +152,7 @@ struct Options {
     std::vector<MemWindow> windows;
     std::string state;
     std::string wave;
+    std::string issue;
     long max_cycles = 200000;
     long bdim = -1;             // < 0 = 用满容量（0 是合法的"非法值"，要能原样传给硬件）
     long grid = 1;              // block 数（多 block 串行跑）
@@ -168,7 +169,7 @@ void usage() {
                  "[--gmem-init ADDR FILE]... [--smem-init ADDR FILE]... "
                  "[--mem-window SPACE ADDR WORDS]... [--max-cycles N] [--trace] "
                  "[--axi-rd-latency N] [--axi-wr-latency N] "
-                 "[--dump-state <file>] [--dump-wave <file.fst>]\n"
+                 "[--dump-state <file>] [--dump-wave <file.fst>] [--dump-issue <file.csv>]\n"
                  "       tb_core --print-shape\n";
 }
 
@@ -284,6 +285,9 @@ bool parse_args(int argc, char** argv, Options& opt) {
         } else if (arg == "--dump-state") {
             if (!need(1)) return false;
             opt.state = argv[++i];
+        } else if (arg == "--dump-issue") {
+            if (!need(1)) return false;
+            opt.issue = argv[++i];
         } else if (arg == "--dump-wave") {
             if (!need(1)) return false;
             opt.wave = argv[++i];
@@ -461,12 +465,29 @@ int main(int argc, char** argv) {
     auto dump_wave = []() {};
 #endif
 
+    // 逐次记录调度器的发射，第一条为第 0 拍，后续空拍保留在时间差中。
+    std::ofstream issue;
+    long first_issue = -1;
+    if (!opt.issue.empty()) {
+        issue.open(opt.issue);
+        if (!issue) {
+            std::cerr << "无法写入发射记录 " << opt.issue << "\n";
+            return 2;
+        }
+        issue << "cycle,wid,pc\n";
+    }
+
     // 时钟和主机访问。AXI-Lite 的每一笔读写都要几个时钟，所以单独记 tick 数，
     // 报出来的 cycles 是"从写 CTRL.start 到看见 done"的时钟数（含轮询开销）。
     long ticks = 0;
     auto tick = [&]() {
         dut->clk = 0;
         dut->eval();
+        if (issue.is_open() && dut->aresetn && dut->issue_valid_o) {
+            if (first_issue < 0) first_issue = ticks;
+            issue << ticks - first_issue << ',' << unsigned(dut->issue_wid_o)
+                  << ',' << dut->issue_pc_o << '\n';
+        }
         dump_wave();
         dut->clk = 1;
         dut->eval();
@@ -716,6 +737,13 @@ int main(int argc, char** argv) {
         }
         if (!write_state(opt, shape, status, cycles, warps, perf, class_cnt, trap,
                          windows_data)) {
+            return 2;
+        }
+    }
+    if (issue.is_open()) {
+        issue.close();
+        if (!issue) {
+            std::cerr << "发射记录写入失败 " << opt.issue << "\n";
             return 2;
         }
     }

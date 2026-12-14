@@ -17,7 +17,8 @@ MEM_MODES := base coal full
 MEM_DEFS_base := -DSK_COALESCE=0 -DSK_L1=0
 MEM_DEFS_coal := -DSK_COALESCE=1 -DSK_L1=0
 MEM_DEFS_full :=
-TB_SRCS  := tb/tb_top.sv tb/tb_axi_mem.sv tb/tb_axil_host.sv
+TB_SRCS  := tb/tb_top.sv tb/tb_axi_mem.sv tb/tb_axil_host.sv tb/tb_fetch_checks.sv
+PROTOCOL_SRCS := tb/tb_protocol_checks.sv tb/tb_fetch_checks.sv tb/tb_protocol.cpp
 TB_DEPS  := $(RTL_SRCS) $(RTL_HEADERS) $(TB_SRCS) tb/tb_core.cpp sw/runtime/skein_abi.h Makefile
 RTL_TOP  ?= SK_core
 TB_TOP   ?= tb_top
@@ -28,7 +29,7 @@ CASES    ?= cases
 CASE     ?=
 WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
-.PHONY: help asm sim test lint rtl-lint rtl-sim regfile protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare bench bench-prepare regress clean
+.PHONY: help asm sim test lint rtl-lint rtl-sim regfile protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare bench bench-prepare fetch regress clean
 
 help:
 	@echo "make asm [SRC=...]   汇编 kernel 到 $(BUILD)/<kernel>.bin"
@@ -46,8 +47,9 @@ help:
 	@echo "make impl            U250 SK_afu 独立布局布线，IMPL_SHAPES=\"$(IMPL_SHAPES)\" IMPL_PERIOD=$(IMPL_PERIOD) ns"
 	@echo "make m5              跑 M5 对照（base/coal/full 三种配置），报告在 $(BUILD)/m5/report.txt"
 	@echo "make bench           4×4 固定工作量、AXI 0/20/80 拍和随机矩阵，报告在 $(BUILD)/bench/"
+	@echo "make fetch           运行 bench，再逐拍检查 1–4 个 warp 的发射序列，记录在 $(BUILD)/fetch/"
 	@echo "make build-check     检查构建依赖、失败退出码和打包脚本，无需 Vivado"
-	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + protocol + shapes + bench + build-check"
+	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + protocol + shapes + fetch + build-check"
 	@echo "make clean           清理构建产物"
 
 $(BUILD):
@@ -70,11 +72,11 @@ lint:
 
 rtl-lint:
 	verilator --lint-only -Wall --top-module $(RTL_TOP) -Irtl $(RTL_SRCS)
-	verilator --lint-only -Wall --top-module $(TB_TOP) -Irtl -Itb $(RTL_SRCS) $(TB_SRCS)
+	verilator --lint-only -Wall --assert --top-module $(TB_TOP) -Irtl -Itb $(RTL_SRCS) $(TB_SRCS)
 	verilator --lint-only -Wall --top-module SK_afu -Irtl $(RTL_SRCS)
 
 $(RTL_TB): $(TB_DEPS) | $(BUILD)
-	verilator --cc --exe --build -j 4 -Wall --top-module $(TB_TOP) -Irtl -Itb \
+	verilator --cc --exe --build -j 4 -Wall --assert --top-module $(TB_TOP) -Irtl -Itb \
 	    -Mdir $(BUILD)/obj_core -o tb_core $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp
 
 # case 驱动的双仿真器对拍：golden 在 skein-case 里跑，RTL 由它调 $(RTL_TB)
@@ -84,7 +86,7 @@ rtl-sim: $(RTL_TB)
 
 # 带波形的模型单独一份；regress 跑的仍然是不带 trace 的轻量版
 $(RTL_TB_TRACE): $(TB_DEPS) | $(BUILD)
-	verilator --cc --exe --build -j 4 -Wall --top-module $(TB_TOP) -Irtl -Itb \
+	verilator --cc --exe --build -j 4 -Wall --assert --top-module $(TB_TOP) -Irtl -Itb \
 	    --trace-fst --trace-structs \
 	    -Mdir $(BUILD)/obj_core_trace -o tb_core_trace $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp
 
@@ -131,7 +133,7 @@ m5-prepare:
 
 # 每种配置单独检查构建和 case 的退出码。全部成功后才汇总，失败时保留分组日志。
 m5-%: m5-prepare $(TB_DEPS)
-	@verilator --cc --exe --build -j 4 -Wall --top-module $(TB_TOP) -Irtl -Itb $(MEM_DEFS_$*) \
+	@verilator --cc --exe --build -j 4 -Wall --assert --top-module $(TB_TOP) -Irtl -Itb $(MEM_DEFS_$*) \
 	        -Mdir $(BUILD)/obj_m5_$* -o tb_m5_$* \
 	        $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp \
 	        > $(BUILD)/m5/$*.build.log 2>&1 || { cat $(BUILD)/m5/$*.build.log; exit 1; }
@@ -146,9 +148,9 @@ m5: $(addprefix m5-,$(MEM_MODES))
 	@cat $(foreach m,$(MEM_MODES),$(BUILD)/m5/$(m).log) > $(BUILD)/m5/report.txt
 
 # 直接驱动 SK_top，独立控制 AXI 各通道。给可执行文件传第二个参数可保存 FST。
-$(BUILD)/obj_protocol_%/tb_protocol: $(RTL_SRCS) $(RTL_HEADERS) tb/tb_protocol.cpp tb/tb_protocol_checks.sv Makefile | $(BUILD)
+$(BUILD)/obj_protocol_%/tb_protocol: $(RTL_SRCS) $(RTL_HEADERS) $(PROTOCOL_SRCS) Makefile | $(BUILD)
 	verilator --cc --exe --build -j 4 -Wall --top-module SK_top -Irtl $(MEM_DEFS_$*) \
-	    --trace-fst --assert -Mdir $(@D) -o tb_protocol $(RTL_SRCS) tb/tb_protocol_checks.sv tb/tb_protocol.cpp
+	    --trace-fst --assert -Mdir $(@D) -o tb_protocol $(RTL_SRCS) $(PROTOCOL_SRCS)
 
 protocol: $(foreach m,$(MEM_MODES),$(BUILD)/obj_protocol_$(m)/tb_protocol)
 	@rc=0; for mode in $(MEM_MODES); do \
@@ -156,7 +158,7 @@ protocol: $(foreach m,$(MEM_MODES),$(BUILD)/obj_protocol_$(m)/tb_protocol)
 	done; exit $$rc
 
 $(BUILD)/obj_%/tb_core: $(TB_DEPS) | $(BUILD)
-	verilator --cc --exe --build -j 4 -Wall --top-module $(TB_TOP) -Irtl -Itb \
+	verilator --cc --exe --build -j 4 -Wall --assert --top-module $(TB_TOP) -Irtl -Itb \
 	    -DSK_NUM_LANES=$(word 1,$(subst x, ,$*)) -DSK_NUM_WARPS=$(word 2,$(subst x, ,$*)) \
 	    -Mdir $(@D) -o tb_core $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp
 
@@ -171,10 +173,13 @@ bench-prepare:
 bench: bench-prepare $(RTL_TB)
 	CARGO=$(CARGO) python3 cases/bench/run.py --rtl-tb $(RTL_TB) --out $(BUILD)/bench
 
+fetch: bench
+	python3 tb/test_fetch.py $(RTL_TB) $(BUILD)/bench/latency-20/alu/alu.bin $(BUILD)/fetch
+
 build-check:
 	bash tb/test_build.sh
 
-regress: lint test rtl-lint rtl-sim regfile protocol shapes bench build-check
+regress: lint test rtl-lint rtl-sim regfile protocol shapes fetch build-check
 
 clean:
 	rm -rf $(BUILD) obj_dir tools/target
