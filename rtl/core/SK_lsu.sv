@@ -93,9 +93,11 @@ module SK_lsu #(
             valid_q <= '0;
             check_q <= 1'b0;
         end else begin
-            valid_q <= (valid_q & ~done_o) | (WARPS'(push_i) << push_wid_i);
+            valid_q <= valid_q & ~done_o;
             check_q <= push_i;
             if (push_i) begin
+                // 流水线无效时 warp 编号可能尚未初始化。
+                valid_q[push_wid_i] <= 1'b1;
                 check_wid_q         <= push_wid_i;
                 check_global_q      <= push_global_i;
                 check_mask_q        <= push_mask_i;

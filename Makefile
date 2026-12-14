@@ -31,7 +31,7 @@ CASE     ?=
 WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
 .PHONY: help asm sim test lint rtl-lint rtl-sim regfile lsu protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare regress clean
-.PHONY: bench bench-prepare bench-4x8 bench-4x8-prepare fetch
+.PHONY: bench bench-prepare bench-4x8 bench-4x8-prepare fetch lsu-xsim
 
 help:
 	@echo "make asm [SRC=...]   汇编 kernel 到 $(BUILD)/<kernel>.bin"
@@ -42,6 +42,7 @@ help:
 	@echo "make rtl-sim         编译 Verilator 模型，跑 $(CASES)/ 的用例，与黄金模型对拍"
 	@echo "make regfile         寄存器堆四读口、清零和随机掩码写检查"
 	@echo "make lsu             检查共享访存轮次、并行回写、写口背压和屏障"
+	@echo "make lsu-xsim        用 Vivado 四态仿真检查无效输入和四个请求同拍完成"
 	@echo "make protocol        连续启动、AXI 背压和错误注入（base/coal/full）"
 	@echo "make shapes          按 SHAPE 扫描所有线程，逐寄存器对拍 4×4、4×8、8×4"
 	@echo "make tb-trace        编译带 FST 波形的模型：tb_core_trace --dump-wave <file.fst>"
@@ -195,6 +196,14 @@ lsu: bench
 	    --rtl-tb $(RTL_TB) --work-dir $(BUILD)/lsu --axi-latency 20 --require-all \
 	    cases/directed/lsu_overlap.toml
 	python3 tb/test_lsu.py $(RTL_TB) $(BUILD)/lsu $(BUILD)/bench/latency-20
+
+# XSim 在 $fatal 后也可能返回 0，必须看到本轮的通过标志。
+lsu-xsim: rtl/SK_pkg.sv rtl/core/SK_lsu_queue.sv rtl/core/SK_lsu.sv tb/tb_lsu_x.sv
+	@mkdir -p $(BUILD)/lsu-xsim
+	cd $(BUILD)/lsu-xsim && export PATH="$(dir $(VIVADO)):$$PATH" && \
+	    xvlog -sv -i $(abspath rtl) $(abspath $^) && \
+	    xelab tb_lsu_x -s lsu && xsim lsu -runall >run.log && \
+	    cat run.log && grep -qx 'tb_lsu_x PASS' run.log
 
 build-check:
 	bash tb/test_build.sh
