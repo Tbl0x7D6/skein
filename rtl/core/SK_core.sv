@@ -237,22 +237,22 @@ module SK_core #(
     assign op_is_bar  = (ctrl.op == SK_OP_SYS) && (ctrl.func == SK_SYS_BAR);
     assign op_is_exit = (ctrl.op == SK_OP_SYS) && (ctrl.func == SK_SYS_EXIT);
 
-    // 冒险都在这里查、查到就重发：读还在等的 load 目标、访存槽还占着、BAR/EXIT 前没排空
+    // 新访存下一拍才进槽，旧请求本拍完成即可接续。源寄存器仍由 scoreboard
+    // 检查，BAR 和 EXIT 等到槽和记分牌都已清空再通过。
+    logic [NUM_WARPS-1:0] lsu_done;
     assign replay = ifid_valid_q && !fetch_oob
                  && (sb_hazard
-                     || (op_is_mem && warp_lsu_busy[ifid_wid_q])
+                     || (op_is_mem && warp_lsu_busy[ifid_wid_q] && !lsu_done[ifid_wid_q])
                      || ((op_is_bar || op_is_exit) && warp_mem_wait[ifid_wid_q]));
 
     // --- 访存接口信号（LSU 实例在下面，scoreboard 和寄存器堆写口都要用）---
     logic                 lsu_push, lsu_fault, lsu_flush;
     logic [3:0]           lsu_fault_code;
-    logic [WARP_W-1:0]    lsu_fault_wid, lsu_wb_wid;
+    logic [WARP_W-1:0]    lsu_fault_wid, sm_wb_wid, gm_wb_wid;
     logic [15:0]          lsu_fault_pc;
-    logic [NUM_WARPS-1:0] lsu_done;
-    logic                 lsu_wb_stall;
-    logic [GPR_W-1:0]     lsu_wb_addr;
-    logic [NUM_LANES-1:0] lsu_wb_mask;
-    logic [NUM_LANES-1:0][31:0] lsu_wb_data;
+    logic                 sm_wb_stall, gm_wb_stall;
+    logic [GPR_W-1:0]     sm_wb_addr, gm_wb_addr;
+    logic [NUM_LANES-1:0] sm_wb_mask;
     // global 请求：coalescer <-> LSU
     logic                 gm_req_start, gm_req_we, gm_done, gm_fault;
     logic [NUM_LANES-1:0][31:0] gm_req_addr, gm_req_wdata;
@@ -260,9 +260,11 @@ module SK_core #(
     logic [NUM_LANES-1:0] gm_wb_mask;
     logic [NUM_LANES-1:0][31:0] gm_wb_data;
     logic                 ev_lds_txn, ev_sts_txn, ev_lds_replay, ev_sts_replay;
-    // shared memory：LSU <-> 4 bank SRAM
-    logic [NUM_LANES-1:0]       smem_req_mask, smem_we;
-    logic [NUM_LANES-1:0][31:0] smem_addr, smem_wdata, smem_rdata;
+    // shared memory：LSU <-> 分 bank 的 SRAM
+    logic                       smem_valid, smem_we;
+    logic [NUM_LANES-1:0]       smem_req_mask;
+    logic [NUM_LANES-1:0][SMEM_W-1:0] smem_addr;
+    logic [NUM_LANES-1:0][31:0] smem_wdata, smem_rdata;
 
     SK_scoreboard #(.WARPS(NUM_WARPS), .NUM_GPR(NUM_GPR)) u_scoreboard (
         .clk        (clk),
@@ -609,21 +611,22 @@ module SK_core #(
         .push_mask_i   (x_mask),
         .busy_o        (warp_lsu_busy),
         .done_o        (lsu_done),
-        .wb_mask_o     (lsu_wb_mask),
-        .wb_wid_o      (lsu_wb_wid),
-        .wb_addr_o     (lsu_wb_addr),
-        .wb_data_o     (lsu_wb_data),
-        .wb_stall_i    (lsu_wb_stall),
+        .sm_wb_mask_o  (sm_wb_mask),
+        .sm_wb_wid_o   (sm_wb_wid),
+        .sm_wb_addr_o  (sm_wb_addr),
+        .sm_wb_stall_i (sm_wb_stall),
+        .gm_wb_wid_o   (gm_wb_wid),
+        .gm_wb_addr_o  (gm_wb_addr),
         .fault_o       (lsu_fault),
         .fault_code_o  (lsu_fault_code),
         .fault_wid_o   (lsu_fault_wid),
         .fault_pc_o    (lsu_fault_pc),
         .flush_i       (lsu_flush),
         .smem_req_mask_o(smem_req_mask),
+        .smem_valid_o  (smem_valid),
         .smem_we_o     (smem_we),
         .smem_addr_o   (smem_addr),
         .smem_wdata_o  (smem_wdata),
-        .smem_rdata_i  (smem_rdata),
         .gm_req_start_o(gm_req_start),
         .gm_req_we_o   (gm_req_we),
         .gm_req_addr_o (gm_req_addr),
@@ -631,18 +634,17 @@ module SK_core #(
         .gm_req_mask_o (gm_req_mask),
         .gm_done_i     (gm_done),
         .gm_fault_i    (gm_fault),
-        .gm_wb_mask_i  (gm_wb_mask),
-        .gm_wb_data_i  (gm_wb_data),
         .ev_lds_txn_o  (ev_lds_txn),
         .ev_sts_txn_o  (ev_sts_txn),
         .ev_lds_replay_o(ev_lds_replay),
         .ev_sts_replay_o(ev_sts_replay)
     );
 
-    // --- shared memory：4 bank，主机口只给 testbench 用 ---
+    // --- shared memory：每 lane 一个 bank，主机口只给 testbench 用 ---
     SK_smem #(.LANES(NUM_LANES), .BANKS(NUM_LANES)) u_smem (
         .clk         (clk),
         .aresetn     (aresetn),
+        .valid_i     (smem_valid),
         .req_mask_i  (smem_req_mask),
         .we_i        (smem_we),
         .addr_i      (smem_addr),
@@ -705,7 +707,7 @@ module SK_core #(
         .dn_fault_i     (c2l_fault),
         .wb_we_o        (gm_wb_mask),
         .wb_data_o      (gm_wb_data),
-        .wb_stall_i     (lsu_wb_stall),
+        .wb_stall_i     (gm_wb_stall),
         .busy_o         (coalescer_busy),
         .done_o         (gm_done),
         .fault_o        (gm_fault)
@@ -805,7 +807,8 @@ module SK_core #(
     );
 
     // --- 寄存器堆写口：流水线提交（优先）和 LSU 回写 ---
-    // 两条写撞在同一个 warp 上时让 LSU 等一拍（`lsu_wb_stall`），一个写口就够。
+    // 每个 warp 一个访存槽，shared 和 global 同拍返回必属不同 warp。
+    // 每组 RF 仍只有一个写口，提交只挡住与它同 warp 的那一路返回。
     always_comb begin
         for (int warp = 0; warp < NUM_WARPS; warp++) begin
             rf_we[warp]    = 1'b0;
@@ -817,12 +820,16 @@ module SK_core #(
                 rf_wlane[warp] = exwb_warp_we_q ? '1 : exwb_we_q;
                 rf_waddr[warp] = exwb_rd_q;
                 rf_wdata[warp] = exwb_data_q;
-            end else if ((lsu_wb_mask != '0) && !lsu_flush
-                         && (lsu_wb_wid == WARP_W'(warp))) begin
+            end else if ((sm_wb_mask != '0) && (sm_wb_wid == WARP_W'(warp))) begin
                 rf_we[warp]    = 1'b1;
-                rf_wlane[warp] = lsu_wb_mask;
-                rf_waddr[warp] = lsu_wb_addr;
-                rf_wdata[warp] = lsu_wb_data;
+                rf_wlane[warp] = sm_wb_mask;
+                rf_waddr[warp] = sm_wb_addr;
+                rf_wdata[warp] = smem_rdata;
+            end else if ((gm_wb_mask != '0) && (gm_wb_wid == WARP_W'(warp))) begin
+                rf_we[warp]    = 1'b1;
+                rf_wlane[warp] = gm_wb_mask;
+                rf_waddr[warp] = gm_wb_addr;
+                rf_wdata[warp] = gm_wb_data;
             end
         end
     end
@@ -842,7 +849,8 @@ module SK_core #(
 
     assign commit_wr    = exwb_valid_q && (exwb_fault_q == SK_STATUS_OK)
                        && (exwb_warp_we_q || (|exwb_we_q));
-    assign lsu_wb_stall = commit_wr && (exwb_wid_q == lsu_wb_wid);
+    assign sm_wb_stall  = commit_wr && (exwb_wid_q == sm_wb_wid);
+    assign gm_wb_stall  = commit_wr && (exwb_wid_q == gm_wb_wid);
     assign lsu_push     = idex_valid_q && !lsu_flush && x_push;
     assign lsu_flush    = stop_now || (state_q == S_DRAIN) || start_pulse;
 
@@ -1077,11 +1085,12 @@ module SK_core #(
                                   || (replay && (ifid_wid_q == WARP_W'(warp)))) begin
                             warp_busy[warp] <= 1'b0;
                         end
-                        // 重发之后先等自己的访存排空，免得反复占着发射口空转
-                        if (replay && (ifid_wid_q == WARP_W'(warp))) begin
-                            warp_wait[warp] <= 1'b1;
-                        end else if (!warp_mem_wait[warp]) begin
+                        // RAW 可能恰好在写回当拍重发。这时下拍就可重新发射，
+                        // 若继续置 wait，将再也等不到这条请求的完成脉冲。
+                        if (lsu_done[warp]) begin
                             warp_wait[warp] <= 1'b0;
+                        end else if (replay && (ifid_wid_q == WARP_W'(warp))) begin
+                            warp_wait[warp] <= 1'b1;
                         end
                     end
                 end

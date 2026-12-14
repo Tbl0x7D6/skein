@@ -1,15 +1,7 @@
-//! scoreboard：每条 warp 一组 "哪些 GPR 还在等 load 的数据" 的 bit。
-//!
-//! 只有 `LDG/LDS` 的目标寄存器会进 scoreboard。ALU 提交当拍才允许同一 warp 再次
-//! 发射，下一条到译码时已经能读到结果（见 SK_scheduler）。译码级（S3）拿这条
-//! 指令真正用到的操作数查一次：
-//!   - RAW：读的寄存器还在等数据；
-//!   - WAW：写的寄存器还在等数据（老的 load 会更晚写回来）。
-//! 查到就让这条指令重发（`hazard_o`），不是把流水卡住。
-//!
-//! 清位时机：LSU 报"这条请求的最后一条 lane 做完了"的那一拍（`clear_i`）。同一拍
-//! 译码的指令还会看到旧值、然后再重发一次，所以数据一定已经进寄存器堆，不会差一拍
-//! （见 docs/practice.md §1.9）。
+//! 每个 warp 记录正在等 LDG/LDS 的目标寄存器，S3 按实际的源和目标检查。
+//! RAW 必须等最后一轮写回之后再读，写回当拍的组合读口仍是旧值。
+//! WAW 可以在旧 load 完成当拍通过，新指令最早下一拍才进 LSU。
+//! 若同一个寄存器既是源又是目标，仍须按 RAW 重发。
 
 module SK_scoreboard #(
     parameter int WARPS  = 4,
@@ -46,7 +38,7 @@ module SK_scoreboard #(
         raw = (chk_srcs_i[0] && pend_chk[chk_ra_i])
            || (chk_srcs_i[1] && pend_chk[chk_rb_i])
            || (chk_srcs_i[2] && pend_chk[chk_rd_i]);
-        waw = chk_wr_rd_i && pend_chk[chk_rd_i];
+        waw = chk_wr_rd_i && pend_chk[chk_rd_i] && !clear_i[chk_wid_i];
 
         hazard_o = chk_valid_i && (raw || waw);
         for (int warp = 0; warp < WARPS; warp++) begin
@@ -62,8 +54,7 @@ module SK_scoreboard #(
                 if (clear_i[warp]) begin
                     pend_q[warp] <= '0;
                 end
-                // 置位写在清位后面：真撞上同一拍（理论上不会，一个 warp 只有一个请求槽），
-                // 老请求的那一位清掉、新 load 的目标保住，不会把新位一起吞掉。
+                // 旧 load 写回与下一条 load 的译码可以同拍，后置位保留新目标。
                 if (set_valid_i && (set_wid_i == WARP_W'(warp)) && (set_rd_i != '0)) begin
                     pend_q[warp][set_rd_i] <= 1'b1;
                 end

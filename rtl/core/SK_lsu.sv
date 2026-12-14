@@ -1,18 +1,9 @@
-//! 访存单元：每个 warp 一个请求槽，轮询服务，一次一条请求。
+//! 非阻塞访存，每个 warp 只有一个请求槽。执行级每拍最多推进一条请求，
+//! 下一拍检查所有活跃 lane。空掩码直接完成，合法请求按地址空间排队。
 //!
-//! 请求由 `SK_core` 的执行级推进来（地址、store 数据、lane 门控都算好了），之后
-//! 流水线就不再等它：`LDG/LDS` 的目标寄存器进 scoreboard，谁读谁重发；`STG/STS`
-//! 是 posted write，`EXIT`/`BAR` 之前必须排空（靠 `busy_o`）。
-//!
-//! 服务前先把整条请求预检查一遍（对齐 + 地址范围，取最低的出错 lane），把错误挡在
-//! 访存之前——和黄金模型"先检查、出错指令零副作用"一致（docs/design.md §5.5）。
-//! 通过之后按地址空间分流：
-//!   - shared：按 bank 冲突把活跃 lane 分成若干轮，每轮并行访问 `SK_smem`；
-//!     写请求先做同地址去重（最高 lane 胜），同地址读做广播；
-//!   - global：交给 `SK_coalescer`，它按 64 B 行合并、走 L1/AXI。
-//!
-//! 回写口是 per-lane 的（`wb_mask_o` + 每 lane 数据），一次可以写回多条 lane；
-//! 写口被同 warp 的流水线提交占着时（`wb_stall_i`）原地等。
+//! shared 每拍按 bank 选择并发出一轮，同时接收上一轮的同步读结果。
+//! global 由合并器按行处理。两路可以同时写不同 warp 的寄存器堆。
+//! 直到最后一次写入或读回被接受才释放槽，供 scoreboard、BAR 和 EXIT 判断。
 
 `include "SK_config.vh"
 
@@ -27,37 +18,37 @@ module SK_lsu #(
 ) (
     input  logic                            clk,
     input  logic                            aresetn,
-    // 请求入口：执行级把这条访存指令推进请求槽
-    input  logic                            push_i,                  // push 一条访存请求
+    // 执行级已算出地址和门控掩码，push 时对应槽必须空闲。
+    input  logic                            push_i,
     input  logic [WARP_W-1:0]               push_wid_i,
-    input  logic                            push_store_i,            // is store?
-    input  logic                            push_global_i,           // is global?
-    input  logic [GPR_W-1:0]                push_rd_i,               // write back 的时候返还给 wb_addr_o
-    input  logic [15:0]                     push_pc_i,               // 这个只是存下来，出错报给 core trap
+    input  logic                            push_store_i,
+    input  logic                            push_global_i,
+    input  logic [GPR_W-1:0]                push_rd_i,               // load 的写回目标
+    input  logic [15:0]                     push_pc_i,               // 出错时报告给 core
     input  logic [LANES-1:0][32:0]          push_addr_i,
     input  logic [LANES-1:0][31:0]          push_wdata_i,
     input  logic [LANES-1:0]                push_mask_i,
-    // 状态：`busy_o` 是"该 warp 还有没做完的访存"，`done_o` 是"本拍做完了"
     output logic [WARPS-1:0]                busy_o,
     output logic [WARPS-1:0]                done_o,
-    // load 数据回写（per lane）
-    output logic [LANES-1:0]                wb_mask_o,
-    output logic [WARP_W-1:0]               wb_wid_o,
-    output logic [GPR_W-1:0]                wb_addr_o,
-    output logic [LANES-1:0][31:0]          wb_data_o,
-    input  logic                            wb_stall_i,
-    // 出错：整个 block 停在第一个出错的 lane 上
+    // 数据直接从 SRAM / 合并器送到核，这里给出写回标签和 shared 的广播掩码
+    output logic [LANES-1:0]                sm_wb_mask_o,
+    output logic [WARP_W-1:0]               sm_wb_wid_o,
+    output logic [GPR_W-1:0]                sm_wb_addr_o,
+    input  logic                            sm_wb_stall_i,
+    output logic [WARP_W-1:0]               gm_wb_wid_o,
+    output logic [GPR_W-1:0]                gm_wb_addr_o,
+    // 出错与排空
     output logic                            fault_o,
     output logic [3:0]                      fault_code_o,
     output logic [WARP_W-1:0]               fault_wid_o,
     output logic [15:0]                     fault_pc_o,
     input  logic                            flush_i,
-    // shared memory：一轮一次（LSU 保证同 bank 同地址）
+    // shared 使用字地址，valid 时每个 bank 至多一个代表 lane。
     output logic [LANES-1:0]                smem_req_mask_o,
-    output logic [LANES-1:0]                smem_we_o,
-    output logic [LANES-1:0][31:0]          smem_addr_o,
+    output logic                            smem_valid_o,
+    output logic                            smem_we_o,
+    output logic [LANES-1:0][$clog2(SMEM_BYTES/4)-1:0] smem_addr_o,
     output logic [LANES-1:0][31:0]          smem_wdata_o,
-    input  logic [LANES-1:0][31:0]          smem_rdata_i,
     // global 请求：交给核里的 SK_coalescer
     output logic                            gm_req_start_o,
     output logic                            gm_req_we_o,
@@ -66,8 +57,6 @@ module SK_lsu #(
     output logic [LANES-1:0]                gm_req_mask_o,
     input  logic                            gm_done_i,
     input  logic                            gm_fault_i,
-    input  logic [LANES-1:0]                gm_wb_mask_i,
-    input  logic [LANES-1:0][31:0]          gm_wb_data_i,
     // 性能事件
     output logic                            ev_lds_txn_o,
     output logic                            ev_sts_txn_o,
@@ -77,298 +66,220 @@ module SK_lsu #(
 
     import SK_pkg::*;
 
-    // 每个 warp 一个请求槽，在时序逻辑里面从 push_xxx_i 打拍赋值
-    logic [WARPS-1:0]                  valid_q;
-    logic [WARPS-1:0]                  store_q;
-    logic [WARPS-1:0]                  global_q;
-    logic [WARPS-1:0][GPR_W-1:0]       rd_q;
-    logic [WARPS-1:0][15:0]            pc_q;
-    logic [WARPS-1:0][LANES-1:0][32:0] addr_q;
-    logic [WARPS-1:0][LANES-1:0][31:0] wdata_q;
-    logic [WARPS-1:0][LANES-1:0]       mask_q;
+    localparam int ADDR_W = $clog2((GMEM_BYTES > SMEM_BYTES) ? GMEM_BYTES : SMEM_BYTES);
+    localparam int SM_W   = $clog2(SMEM_BYTES);
 
-    // 正在服务的请求
-    typedef enum logic [2:0] {
-        ST_IDLE, ST_FAULT, ST_SMEM_ROUND, ST_SMEM_ISSUE, ST_SMEM_WAIT, ST_GMEM
-    } svc_e;
-    svc_e              svc_q;         // 状态
-    logic [WARP_W-1:0] sel_q;
-    logic [WARP_W-1:0] rr_q;          // 下一次从哪个 warp 开始找
-    logic [3:0]        check_code_q;  // 预检查出的错误码（ST_FAULT 用）
-    logic [LANES-1:0]  rem_q;         // shared：还没服务的活跃 lane
-    logic [LANES-1:0]  round_q;       // shared：本轮的 lane（寄存一拍，缩短回写路径）
-    logic              gm_started_q;
+    // --- 请求槽和入口预检查 ---
+    logic [WARPS-1:0]             valid_q, store_q;
+    logic [WARPS-1:0][GPR_W-1:0]  rd_q;
+    logic [WARPS-1:0][15:0]       pc_q;
+    logic [WARPS-1:0][LANES-1:0]  mask_q;
 
-    logic [WARP_W-1:0] sel, sel_next;
-    logic              sel_valid;
-    logic [WARP_W-1:0] index;
-    logic              start;
+    // 每个 warp 一行，两路各按自己的队首组合读。Vivado 2022.1 需要扁平的行宽
+    // 才能推断 LUTRAM。复位只清有效位，空槽的数据不参与访存。
+    typedef logic [LANES-1:0][ADDR_W-1:2] words_t;
+    (* ram_style = "distributed" *) logic [LANES*(ADDR_W-2)-1:0] addr_q [WARPS];
+    (* ram_style = "distributed" *) logic [LANES*32-1:0] wdata_q [WARPS];
 
-    // round-robin 选择有积压请求的 warp
-    always_comb begin
-        sel_next  = '0;
-        sel_valid = 1'b0;
-        for (int i = 0; i < WARPS; i++) begin
-            index = rr_q + WARP_W'(i);        // WARPS 是 2 的幂，加法自然回绕
-            if (!sel_valid && valid_q[index]) begin
-                sel_next  = WARP_W'(index);
-                sel_valid = 1'b1;
-            end
-        end
-    end
+    logic                      check_q, check_global_q;
+    logic [WARP_W-1:0]         check_wid_q;
+    logic [LANES-1:0][32:0]    check_addr_q;
+    logic [LANES-1:0]          check_mask_q;
+    logic [3:0]                check_code;
 
-    // 这一拍可以发起一条新的访存请求
-    assign start = (svc_q == ST_IDLE) && sel_valid;
-    // 没有 IDLE 的时候先把 sel_q 做完，到 IDLE 切下一条请求
-    assign sel   = (svc_q == ST_IDLE) ? sel_next : sel_q;
-
-    // --- 选中请求的字段 ---
-    logic              cur_store, cur_global;
-    logic [LANES-1:0]  cur_mask;
-    logic [LANES-1:0][31:0] cur_addr, cur_wdata;
-
-    assign cur_store  = store_q[sel];
-    assign cur_global = global_q[sel];
-    assign cur_mask   = mask_q[sel];
-    for (genvar lane = 0; lane < LANES; lane++) begin : g_addr
-        assign cur_addr[lane] = addr_q[sel][lane][31:0];
-    end
-    assign cur_wdata  = wdata_q[sel];
-
-    // --- 预检查：最低的出错 lane 决定错误码（和黄金模型的 lane 升序检查一致）---
-    logic       chk_fault;
-    logic [3:0] chk_code;
-    always_comb begin
-        logic [3:0] lane_code;
-        chk_fault = 1'b0;
-        chk_code  = SK_STATUS_OK;
-        for (int lane = 0; lane < LANES; lane++) begin
-            lane_code = SK_STATUS_OK;
-            if (cur_mask[lane]) begin
-                if (cur_addr[lane][1:0] != 2'b00) begin
-                    lane_code = SK_STATUS_UNALIGNED;
-                end else if (cur_global && (addr_q[sel][lane] > 33'(GMEM_BYTES - 4))) begin
-                    lane_code = SK_STATUS_GMEM_OOB;
-                end else if (!cur_global && (addr_q[sel][lane] > 33'(SMEM_BYTES - 4))) begin
-                    lane_code = SK_STATUS_SMEM_OOB;
-                end
-            end
-            if (!chk_fault && (lane_code != SK_STATUS_OK)) begin
-                chk_fault = 1'b1;
-                chk_code  = lane_code;
-            end
-        end
-    end
-
-    // --- shared memory 分轮：先把同地址的写去重（最高 lane 胜），再按 bank 贪心 ---
-    // 这一段代码目标是仲裁得出 round_mask（本轮需要处理的 lane）和 next_rem（下一轮还剩哪些 lane）
-    logic [LANES-1:0] eff_mask, drop_mask, round_mask, next_rem;
-    logic [BANK_W-1:0] bank_of_lane [LANES];
-
-    always_comb begin
-        for (int lane = 0; lane < LANES; lane++) begin
-            bank_of_lane[lane] = cur_addr[lane][2+BANK_W-1:2];
-        end
-    end
-
-    always_comb begin
-        logic [LANES-1:0] bank_used;
-        logic [LANES-1:0][31:0] bank_addr;
-
-        // 写：同一个 word 只留最高 lane（golden 按 lane 升序写、后写覆盖）
-        eff_mask = rem_q;
-        if (cur_store) begin
-            for (int lane = 0; lane < LANES; lane++) begin
-                if (rem_q[lane]) begin
-                    for (int other = lane + 1; other < LANES; other++) begin
-                        if (rem_q[other] && (cur_addr[other] == cur_addr[lane])) begin
-                            eff_mask[lane] = 1'b0;
-                        end
-                    end
-                end
-            end
-        end
-
-        round_mask = '0;      // 这一轮可以解决掉的 lane
-        bank_used  = '0;
-        bank_addr  = '0;
-        for (int lane = 0; lane < LANES; lane++) begin
-            if (eff_mask[lane]) begin
-                if (!bank_used[bank_of_lane[lane]]) begin
-                    round_mask[lane] = 1'b1;      // 初次访问某个 bank
-                    bank_used[bank_of_lane[lane]] = 1'b1;
-                    bank_addr[bank_of_lane[lane]] = cur_addr[lane];
-                end else if (bank_addr[bank_of_lane[lane]] == cur_addr[lane]) begin
-                    round_mask[lane] = 1'b1;      // 广播
-                end
-            end
-        end
-    end
-
-    assign drop_mask = rem_q & ~eff_mask;                   // 低 lane 的重复地址写无意义
-    assign next_rem  = rem_q & ~(round_mask | drop_mask);   // 连同（广播后）本轮解决的 lane 一起置零
-
-    always_comb begin
-        smem_req_mask_o = ((svc_q == ST_SMEM_ISSUE) || (svc_q == ST_SMEM_WAIT))
-                          ? round_q : '0;
-        for (int lane = 0; lane < LANES; lane++) begin
-            smem_we_o[lane]    = (svc_q == ST_SMEM_ISSUE) && cur_store && round_q[lane];
-            smem_addr_o[lane]  = cur_addr[lane];
-            smem_wdata_o[lane] = cur_wdata[lane];
-        end
-    end
-
-    // --- global 通路：交给 coalescer ---
-    assign gm_req_start_o = (svc_q == ST_GMEM) && !gm_started_q;
-    assign gm_req_we_o    = cur_store;
-    assign gm_req_addr_o  = cur_addr;
-    assign gm_req_wdata_o = cur_wdata;
-    assign gm_req_mask_o  = cur_mask;
-
-    // --- 回写源：shared 一次本轮全部 lane，global 由 coalescer 给 ---
-    logic [LANES-1:0]       smem_wb_mask;
-    logic [LANES-1:0][31:0] smem_wb_data;
-
-    always_comb begin
-        smem_wb_mask = '0;
-        smem_wb_data = '0;
-        if ((svc_q == ST_SMEM_WAIT) && !cur_store && !wb_stall_i) begin
-            smem_wb_mask = round_q;
-            for (int lane = 0; lane < LANES; lane++) begin
-                smem_wb_data[lane] = smem_rdata_i[lane];
-            end
-        end
-    end
-
-    assign wb_mask_o = (svc_q == ST_SMEM_WAIT) ? smem_wb_mask : gm_wb_mask_i;
-    assign wb_data_o = (svc_q == ST_SMEM_WAIT) ? smem_wb_data : gm_wb_data_i;
-    assign wb_wid_o  = sel;
-    assign wb_addr_o = rd_q[sel];
-
-    logic req_done;  // 本拍完成，下一拍返回 IDLE
     assign busy_o = valid_q;
-    assign done_o = req_done ? (WARPS'(1) << sel) : '0;
-
-    assign fault_o      = (svc_q == ST_FAULT);
-    assign fault_code_o = check_code_q;
-    assign fault_wid_o  = sel_q;
-    assign fault_pc_o   = pc_q[sel_q];
-
-    // 对应时序逻辑部分会出现 svc_q <= ST_IDLE 的地方
-    always_comb begin
-        req_done = 1'b0;
-        if (svc_q == ST_IDLE) begin
-            req_done = start && (cur_mask == '0);
-        end else if (svc_q == ST_SMEM_ISSUE) begin
-            // 写请求在 ISSUE 当拍生效；load 还要等读数据
-            req_done = cur_store && (rem_q == '0);
-        end else if (svc_q == ST_SMEM_WAIT) begin
-            req_done = !wb_stall_i && (rem_q == '0);
-        end else if (svc_q == ST_GMEM) begin
-            req_done = gm_done_i && !gm_fault_i;
-        end
-    end
-
-    assign ev_lds_txn_o    = (svc_q == ST_SMEM_WAIT) && req_done && !cur_store;
-    assign ev_sts_txn_o    = (svc_q == ST_SMEM_ISSUE) && req_done && cur_store;
-    // 从第二轮起每进 ROUND 一次计一次。WAIT 的写口背压和同址写去重都不多计。
-    wire extra_round = (svc_q == ST_SMEM_ROUND) && (rem_q != cur_mask);
-    assign ev_lds_replay_o = extra_round && !cur_store;
-    assign ev_sts_replay_o = extra_round &&  cur_store;
-
-    // --- 顺序逻辑 ---
     always_ff @(posedge clk) begin
         if (!aresetn || flush_i) begin
-            valid_q      <= '0;
-            svc_q        <= ST_IDLE;
-            sel_q        <= '0;
-            rr_q         <= '0;
-            check_code_q <= SK_STATUS_OK;
-            rem_q        <= '0;
-            round_q      <= '0;
-            gm_started_q <= 1'b0;
+            valid_q <= '0;
+            check_q <= 1'b0;
         end else begin
+            valid_q <= (valid_q & ~done_o) | (WARPS'(push_i) << push_wid_i);
+            check_q <= push_i;
             if (push_i) begin
-                valid_q[push_wid_i]  <= 1'b1;
-                store_q[push_wid_i]  <= push_store_i;
-                global_q[push_wid_i] <= push_global_i;
-                rd_q[push_wid_i]     <= push_rd_i;
-                pc_q[push_wid_i]     <= push_pc_i;
-                addr_q[push_wid_i]   <= push_addr_i;
-                wdata_q[push_wid_i]  <= push_wdata_i;
-                mask_q[push_wid_i]   <= push_mask_i;
+                check_wid_q         <= push_wid_i;
+                check_global_q      <= push_global_i;
+                check_mask_q        <= push_mask_i;
+                check_addr_q        <= push_addr_i;
+                store_q[push_wid_i] <= push_store_i;
+                rd_q[push_wid_i]    <= push_rd_i;
+                pc_q[push_wid_i]    <= push_pc_i;
             end
-
-            unique case (svc_q)
-                ST_IDLE: begin
-                    gm_started_q <= 1'b0;
-                    if (start) begin
-                        sel_q <= sel_next;
-                        if (cur_mask == '0) begin
-                            // 一条 lane 都不活跃：不算访问，直接完成
-                            valid_q[sel_next] <= 1'b0;
-                            rr_q              <= sel_next + WARP_W'(1);
-                        end else if (chk_fault) begin
-                            svc_q        <= ST_FAULT;
-                            check_code_q <= chk_code;
-                        end else if (cur_global) begin
-                            svc_q <= ST_GMEM;
-                        end else begin
-                            svc_q <= ST_SMEM_ROUND;
-                            rem_q <= cur_mask;
-                        end
-                    end
-                end
-                ST_FAULT: begin
-                    // 整台核停在第一个出错的 lane 上；等 flush 清掉
-                end
-                ST_SMEM_ROUND: begin
-                    // 先把本轮要服务的 lane 定下来并寄存：bank 冲突逻辑不进回写路径
-                    round_q <= round_mask;
-                    rem_q   <= next_rem;
-                    svc_q   <= ST_SMEM_ISSUE;
-                end
-                ST_SMEM_ISSUE: begin
-                    if (cur_store) begin
-                        // 写当拍生效：本轮做完就排下一轮
-                        if (rem_q == '0) begin
-                            valid_q[sel_q] <= 1'b0;
-                            rr_q           <= sel_q + WARP_W'(1);
-                            svc_q          <= ST_IDLE;
-                        end else begin
-                            svc_q <= ST_SMEM_ROUND;
-                        end
-                    end else begin
-                        svc_q <= ST_SMEM_WAIT;
-                    end
-                end
-                ST_SMEM_WAIT: begin
-                    // 读数据有效；写口忙就原地等
-                    if (!wb_stall_i) begin
-                        if (rem_q == '0) begin
-                            valid_q[sel_q] <= 1'b0;
-                            rr_q           <= sel_q + WARP_W'(1);
-                            svc_q          <= ST_IDLE;
-                        end else begin
-                            svc_q <= ST_SMEM_ROUND;
-                        end
-                    end
-                end
-                ST_GMEM: begin
-                    if (!gm_started_q) gm_started_q <= 1'b1;
-                    if (gm_fault_i) begin
-                        svc_q        <= ST_FAULT;
-                        check_code_q <= SK_STATUS_GMEM_OOB;
-                    end else if (gm_done_i) begin
-                        valid_q[sel_q] <= 1'b0;
-                        rr_q           <= sel_q + WARP_W'(1);
-                        svc_q          <= ST_IDLE;
-                        gm_started_q   <= 1'b0;
-                    end
-                end
-                default: svc_q <= ST_IDLE;
-            endcase
         end
     end
 
+    always_ff @(posedge clk) begin
+        if (push_i && push_store_i) wdata_q[push_wid_i] <= push_wdata_i;
+    end
+
+    // 保留加法的第 33 位检查上溢和负偏移。最低出错 lane 优先，该 lane 先查对齐。
+    always_comb begin
+        check_code = SK_STATUS_OK;
+        for (int i = 0; i < LANES; i++) begin
+            if (check_mask_q[i] && (check_code == SK_STATUS_OK)) begin
+                if (check_addr_q[i][1:0] != '0)
+                    check_code = SK_STATUS_UNALIGNED;
+                else if (check_global_q && (check_addr_q[i] > 33'(GMEM_BYTES - 4)))
+                    check_code = SK_STATUS_GMEM_OOB;
+                else if (!check_global_q && (check_addr_q[i] > 33'(SMEM_BYTES - 4)))
+                    check_code = SK_STATUS_SMEM_OOB;
+            end
+        end
+    end
+
+    // 在途 global 返回的错误优先于同拍的入口错误。寄存后由核统一 flush 和排空 AXI。
+    assign fault_pc_o = pc_q[fault_wid_o];
+    always_ff @(posedge clk) begin
+        if (!aresetn || flush_i) begin
+            fault_o      <= 1'b0;
+            fault_code_o <= SK_STATUS_OK;
+            fault_wid_o  <= '0;
+        end else if (gm_fault_i || (check_q && (check_code != SK_STATUS_OK))) begin
+            fault_o      <= 1'b1;
+            fault_code_o <= gm_fault_i ? SK_STATUS_GMEM_OOB : check_code;
+            fault_wid_o  <= gm_fault_i ? gm_wb_wid_o : check_wid_q;
+        end
+    end
+
+    wire enqueue = check_q && (check_mask_q != '0) && (check_code == SK_STATUS_OK);
+    words_t checked;
+    for (genvar i = 0; i < LANES; i++) begin : g_checked
+        assign checked[i] = check_addr_q[i][ADDR_W-1:2];
+    end
+    always_ff @(posedge clk) begin
+        if (enqueue) begin
+            mask_q[check_wid_q] <= check_mask_q;
+            addr_q[check_wid_q] <= checked;
+        end
+    end
+
+    // --- global 队首一直保留到最后一组完成，合并器仍然只接一条请求 ---
+    logic gm_valid, gm_started_q;
+    words_t gm_addr;
+    SK_lsu_queue #(.WARPS(WARPS)) u_gm_queue (
+        .clk, .aresetn, .flush_i,
+        .push_i (enqueue && check_global_q),
+        .wid_i  (check_wid_q),
+        .pop_i  (gm_done_i),
+        .valid_o(gm_valid),
+        .wid_o  (gm_wb_wid_o)
+    );
+
+    assign gm_req_start_o = gm_valid && !gm_started_q && !flush_i;
+    assign gm_req_we_o    = store_q[gm_wb_wid_o];
+    assign gm_req_wdata_o = wdata_q[gm_wb_wid_o];
+    assign gm_req_mask_o  = mask_q[gm_wb_wid_o];
+    assign gm_wb_addr_o   = rd_q[gm_wb_wid_o];
+    assign gm_addr        = addr_q[gm_wb_wid_o];
+    for (genvar i = 0; i < LANES; i++) begin : g_global_addr
+        assign gm_req_addr_o[i] = 32'(gm_addr[i]) << 2;
+    end
+
+    always_ff @(posedge clk) begin
+        if (!aresetn || flush_i || gm_done_i) gm_started_q <= 1'b0;
+        else if (gm_req_start_o) gm_started_q <= 1'b1;
+    end
+
+    // --- shared 预处理，与检查并行。每个不同的字只留最高活跃 lane 作代表 ---
+    // 同址写由代表给出数据，同址读在返回时还原所有接收者。只比较上三角。
+    typedef logic [LANES-1:0][LANES-1:0] pairs_t;
+    pairs_t same_bank, same_word;
+    pairs_t [WARPS-1:0] bank_q, word_q;
+    logic [LANES-1:0] representatives;
+    always_comb begin
+        same_bank = '0;
+        same_word = '0;
+        for (int i = 0; i < LANES; i++) begin
+            for (int j = i + 1; j < LANES; j++) begin
+                same_bank[i][j] = check_addr_q[i][BANK_W+1:2] == check_addr_q[j][BANK_W+1:2];
+                same_word[i][j] = check_mask_q[i] && check_mask_q[j]
+                                && (check_addr_q[i][SM_W-1:2] == check_addr_q[j][SM_W-1:2]);
+            end
+            representatives[i] = check_mask_q[i] && !(|same_word[i]);
+        end
+    end
+
+    // --- 选轮。每个 bank 选剩下的最高代表，各 lane 并行判断，没有逐 lane 的优先链 ---
+    words_t            sm_addr;
+    logic              sm_valid, sm_last;
+    logic [WARP_W-1:0] sm_wid;
+    logic [WARPS-1:0][LANES-1:0] rem_q;
+    logic [LANES-1:0]  winners, served, remaining;
+    logic              advance, issue, store;
+    logic              read_q, read_last_q, extra_q;
+    logic [LANES-1:0]  read_mask_q;
+
+    // 只有返回被挡住才停整条 shared 路，global 仍可独立推进。
+    assign advance = !read_q || !sm_wb_stall_i;
+    assign issue   = sm_valid && advance && !flush_i;
+    assign store   = store_q[sm_wid];
+
+    SK_lsu_queue #(.WARPS(WARPS)) u_sm_queue (
+        .clk, .aresetn, .flush_i,
+        .push_i (enqueue && !check_global_q),
+        .wid_i  (check_wid_q),
+        .pop_i  (issue && sm_last),
+        .valid_o(sm_valid),
+        .wid_o  (sm_wid)
+    );
+
+    always_comb begin
+        for (int i = 0; i < LANES; i++)
+            winners[i] = rem_q[sm_wid][i] && !(|(bank_q[sm_wid][i] & rem_q[sm_wid]));
+        for (int i = 0; i < LANES; i++)
+            served[i] = winners[i] || (|(word_q[sm_wid][i] & winners));
+        remaining = rem_q[sm_wid] & ~winners;
+        sm_last = (remaining == '0);
+    end
+
+    always_ff @(posedge clk) begin
+        if (enqueue && !check_global_q) begin
+            bank_q[check_wid_q] <= same_bank;
+            word_q[check_wid_q] <= same_word;
+            rem_q[check_wid_q]  <= representatives;
+        end
+        // 入队和续轮可同拍发生。单槽约束保证两个写入目标不同。
+        if (issue && !sm_last) rem_q[sm_wid] <= remaining;
+    end
+
+    // --- 发往 SRAM 和同步读返回。最后一轮离开队首后，标签随流水前进，槽仍忙 ---
+    assign smem_req_mask_o = winners;
+    assign smem_valid_o    = issue;
+    assign smem_we_o       = store;
+    assign smem_wdata_o    = wdata_q[sm_wid];
+    assign sm_addr         = addr_q[sm_wid];
+    for (genvar i = 0; i < LANES; i++) begin : g_sm_addr
+        assign smem_addr_o[i] = sm_addr[i][SM_W-1:2];
+    end
+    assign sm_wb_mask_o    = (read_q && advance && !flush_i) ? read_mask_q : '0;
+    assign sm_wb_addr_o    = rd_q[sm_wb_wid_o];
+
+    always_ff @(posedge clk) begin
+        if (!aresetn || flush_i) begin
+            read_q  <= 1'b0;
+            extra_q <= 1'b0;
+        end else if (advance) begin
+            extra_q     <= sm_valid && !sm_last;
+            read_q      <= sm_valid && !store;
+            read_mask_q <= served;
+            read_last_q <= sm_last;
+            sm_wb_wid_o <= sm_wid;
+        end
+    end
+
+    // 非末轮发出后，下一轮才算额外访问。停顿和被撤销的轮次都不计。
+    assign ev_lds_replay_o = issue && !store && extra_q;
+    assign ev_sts_replay_o = issue &&  store && extra_q;
+    assign ev_sts_txn_o    = issue &&  store &&  sm_last;
+    assign ev_lds_txn_o    = read_q && advance && read_last_q && !flush_i;
+
+    // 四个来源可以同拍完成，必属不同 warp。空掩码也要清 scoreboard。
+    always_comb begin
+        done_o = '0;
+        if (!flush_i) begin
+            if (check_q && (check_mask_q == '0)) done_o[check_wid_q] = 1'b1;
+            if (gm_done_i)    done_o[gm_wb_wid_o] = 1'b1;
+            if (ev_sts_txn_o) done_o[sm_wid] = 1'b1;
+            if (ev_lds_txn_o) done_o[sm_wb_wid_o] = 1'b1;
+        end
+    end
 endmodule
