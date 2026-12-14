@@ -6,6 +6,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from lsu_masks import check_masks
+
 
 def check(output, shape, tb):
     lanes, warps = map(int, shape.split("x"))
@@ -115,10 +117,13 @@ status = "OK"
 """)
 
     # 逐寄存器、谓词及内存比对由已有 runner 执行。只传本轮生成的文件。
-    subprocess.run([
+    runner = [
         os.environ.get("CARGO", "cargo"), "run", "--quiet", "--manifest-path",
         "tools/Cargo.toml", "--bin", "skein-case", "--", "--require-all",
-        "--rtl-tb", tb, "--work-dir", output,
+        "--rtl-tb", tb,
+    ]
+    subprocess.run([
+        *runner, "--work-dir", output,
         output / "ids.toml", output / "vec.toml", output / "last.toml", output / "perf.toml",
         output / "alias.toml",
     ], check=True)
@@ -159,6 +164,7 @@ status = "OK"
         if alias["perf"][key] != count * warps:
             raise ValueError(f"{shape} 别名用例 {key} 应为 {count * warps}")
     print(f"{shape} 全部 {capacity} 个线程编号、末 warp 异常坐标、共享访存和性能计数正确", flush=True)
+    check_masks(output / "masks", runner, lanes, warps)
 
 
 if __name__ == "__main__":
