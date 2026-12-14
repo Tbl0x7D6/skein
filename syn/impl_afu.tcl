@@ -29,6 +29,23 @@ proc report_regfile_paths {} {
     report_timing -to $state -delay_type max -max_paths 10 -file regfile_write.rpt
 }
 
+proc report_fetch_paths {} {
+    # 两侧的寄存器切分决定取指路径。只看核内到地址脚的路径，排除主机装载。
+    set mem [get_cells -hierarchical -filter {NAME =~ */u_imem/* &&
+        (REF_NAME =~ URAM* || REF_NAME =~ RAMB*)}]
+    if {[llength $mem]} {
+        set addr [get_pins -of_objects $mem -filter {DIRECTION == IN && REF_PIN_NAME =~ ADDR*}]
+        set core [get_cells -hierarchical -filter {NAME =~ */u_core/* && IS_SEQUENTIAL}]
+        report_timing -from $core -to $addr -max_paths 5 -file fetch_addr.rpt
+        report_timing -from $mem -max_paths 5 -file fetch_data.rpt
+    }
+    # PC 越界比较与同步读并行，路径可以起自核外的镜像长度寄存器。
+    set oob [get_cells -hierarchical -filter {NAME =~ */u_imem/*oob* && IS_SEQUENTIAL}]
+    if {[llength $oob]} {
+        report_timing -to $oob -max_paths 5 -file fetch_oob.rpt
+    }
+}
+
 proc implement {shape period sources} {
     if {[llength $sources] < 2 || ![regexp {^([1-9][0-9]*)x([1-9][0-9]*)$} $shape -> lanes warps]
         || ![regexp {^[0-9]+(\.[0-9]+)?$} $period] || $period <= 0} {
@@ -79,6 +96,7 @@ proc implement {shape period sources} {
     if {[llength $bank] != 1} { error "Expected one SK_regfile instance" }
     report_utilization -cells $bank -file regfile_util.rpt
     report_regfile_paths
+    report_fetch_paths
 
     set summary "SK_afu $part $shape $period ns Vivado [version -short]"
     foreach {scope rpt} {AFU route_util.rpt RF regfile_util.rpt} {
