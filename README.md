@@ -12,7 +12,10 @@ R2 改用 [LUTRAM 寄存器堆](docs/plan.md#r2-寄存器堆)，保留三个组�
 R3 加入[性能计数与固定工作量基准](docs/plan.md#r3-性能计数与基准程序)，
 用五版整数矩阵乘演示寄存器复用、共享内存分轮和全局写合并。
 R4 [缩短取指流水](docs/plan.md#r4-取指与调度)，普通指令的同一 warp 发射间隔从
-5 拍减到 4 拍。4 个 warp 已能填满纯算术的发射口，增加 warp 的收益取决于访存等待。
+5 拍减到 4 拍。4 个 warp 已能填满纯算术的发射口。
+R5 [分开调度共享和全局访存](docs/plan.md#r5-共享内存与访存调度)。共享内存每拍能接一轮，
+另一条 warp 等 DDR 时仍可读写。4×4 混合程序在 AXI 额外延迟 20 拍时从 18,317 拍降到
+16,317 拍。这里和后文的 R5 周期都来自 RTL 仿真。
 
 ## 快速上手
 
@@ -27,17 +30,19 @@ make sim SRC=cases/kernels/vecadd/vecadd.s ARGS="--help"         # 两个工具�
 make rtl-sim                                                    # 把 cases/ 逐个送进 RTL 和黄金模型对拍
 make regfile                                                    # 寄存器堆独立检查，包含清零、掩码写和四路组合读
 make protocol                                                   # 连续启动、AXI 背压、读写注错
-make shapes                                                     # 检查 4×4、4×8、8×4 的线程编号及寄存器
+make lsu                                                        # 含 bench，逐拍检查分轮、同时写回、写口争用与屏障
+make lsu-xsim                                                   # 可选，Vivado 四态仿真，检查空拍和四路同拍完成
+make shapes                                                     # 检查 4×4、4×8、8×4 的线程编号、寄存器及访存掩码
 make build-check                                                # 用工具替身验证构建失败和重复打包
 make tb-trace                                                   # 编译带 FST 波形的模型（手动跑 tb_core_trace）
 make wave CASE=cases/directed/sum.toml                          # 跑单个 case，波形 dump 到 build/sum.fst
 make synth SYN_LANES=4                                           # Vivado 独立综合到 opt_design
 make impl                                                       # Vivado 独立布局布线 SK_afu，默认 4×4、5 ns
 make m5                                                          # M5 对照：base / coal / full 三种内存配置
-make bench                                                       # 4×4 运行 13 个程序，扫描三档 AXI 延迟，另验随机矩阵
+make bench                                                       # 4×4 运行 14 个程序，扫描三档 AXI 延迟，另验随机矩阵
 make fetch                                                       # 包含 bench，逐拍检查 1–4 个活跃 warp 的发射
 make bench-4x8                                                   # 4×8，比较 16 和 32 线程平分同样的工作
-make -j4 regress                                                # Rust、RTL lint、对拍、协议、形状、取指、两种容量的基准和构建检查
+make -j4 regress                                                # Rust、RTL lint、对拍、协议、形状、取指、访存、基准和构建检查
 ```
 
 上板：
@@ -59,7 +64,11 @@ sudo sw/runtime/skein_run --xclbin <xclbin> --image <vecadd.bin> --workload veca
 `build/bench-4x8/16/` 和 `build/bench-4x8/32/`。读报告时可跟着
 [波形示例](docs/practice.md#191-用波形核对计数)区分发射空拍、译码重发和可重叠的访存等待。
 
-`make rtl-sim` 默认对拍 51 个用例。测试台通过 AXI-Lite 写入程序和参数、启动、
+执行 `make lsu` 后，对照[两条 warp 的程序](cases/directed/lsu_overlap.s)查看
+`build/lsu/lsu_overlap-20.csv` 和 `lsu_overlap-7.csv`。前者的第 47 拍 W0 仍在等 R，
+后者同一拍 W0 和 W1 都写回。信号含义见[工程手册](docs/practice.md#192-两条-warp-怎样共用写口)。
+
+`make rtl-sim` 默认对拍 52 个用例。测试台通过 AXI-Lite 写入程序和参数、启动、
 轮询完成并读回状态。每项结果的 `cycles` 包含轮询开销。加 `--stats` 可看核内
 周期和[计数明细](docs/design.md#13-性能计数器)。
 
@@ -91,7 +100,7 @@ cargo run --manifest-path tools/Cargo.toml --bin skein-case -- \
 ## 目录结构
 
 ```
-rtl/       可综合 RTL。lib/ 通用原语，core/ 译码执行提交与 SK_core，sched/ warp
+rtl/       可综合 RTL。lib/ 通用原语，core/ 译码执行提交、LSU 与 SK_core，sched/ warp
            调度与 scoreboard，mem/ IMEM、4 bank shared、coalescer、16 KB L1 与
            512-bit AXI4 master，top/ 主机接口（SK_ctrl）与上板壳（SK_top / SK_afu）；
            SK_config.vh 是全局参数，SK_pkg.sv 是公共类型

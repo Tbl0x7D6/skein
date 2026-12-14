@@ -31,6 +31,13 @@ always_ff @(posedge clk) begin
 end
 ```
 
+例如，执行级在复位时只清流水线有效位。空拍时 `push_wid_i` 可能为 X。
+即使 `push_i=0`，把零左移一个未知的位数，结果在四态仿真中也会变成 X，
+污染整个请求槽占用表。[LSU](../rtl/core/SK_lsu.sv) 只在 `if (push_i)` 内用
+warp 编号置位。这样既能保留未复位的数据寄存器，又能让控制信号保持确定。
+用 `make lsu-xsim` 复查[未初始化输入、停顿和四个 warp 同拍完成](../tb/tb_lsu_x.sv)。
+这项测试需要 Vivado。常规 `make regress` 仍不依赖 Vivado。
+
 ### 1.3 握手（valid/ready）
 
 统一采用 valid 不被 ready 阻塞的协议：
@@ -66,7 +73,8 @@ end
   如果给数据数组加全量复位，综合器可能把它展开成 FF 和选择器。改动后先跑
   `make regfile`，再用 `make impl` 查 `build/impl/5.000ns/4x4/` 下的报告。
   `route_hier.rpt` 的 `u_regfile` 行单列寄存器堆，`ram.rpt` 列出各份数据副本。
-  全核的 LUTRAM 还包含 L1 标签。`operands.rpt` 看送到操作数寄存器的数据路径，
+  全核的 LUTRAM 还包含 L1 标签和访存槽的地址、写数据。
+  `operands.rpt` 看送到操作数寄存器的数据路径，
   `regfile_read.rpt` 只看其中经过分布式 RAM 输出的路径。`regfile_write.rpt` 查写入，
   留意终点是数据、地址、写使能还是有效位寄存器。全核最慢路径另查 `route_timing.rpt`。
 - **硬存储块**　U250 上 shared memory 和 L1 数据阵列使用 BRAM，4096 × 32 位
@@ -74,10 +82,11 @@ end
   取指时同时查 `fetch_addr.rpt`（核内到 IMEM 地址脚，排除主机装载）、
   `fetch_data.rpt`（IMEM 读出到下一组寄存器）、`fetch_oob.rpt`（PC 越界比较）。
   先找起点、终点和 setup 余量，再查全核最慢路径，避免把某条局部路径的余量当作全核余量。
-- **多 bank shared**（`SK_smem`）：bank 数 = lane 数，一个 bank 一个写口 + 一个同步
-  读口，读地址就是本轮那条 lane 的地址。测试台的主机口（装初态 / 读快照）**借道**
-  bank 的端口，只在核空闲时用；给主机读的地址和 lane 的地址要显式二选一，别让主机
-  的 `host_raddr` 悄悄把某个 bank 的读口从本轮 lane 地址上抢走（P5 调试时踩过这个）。
+- **共享内存**　每个 bank 有一个写口和一个同步读口。地址来自该 bank 本轮的代表
+  lane。主机只在核空闲时借用端口装初态或读快照，读地址和 bank 编号也要同时采样。
+  `lsu.rpt` 看进入 LSU 状态寄存器的路径，`smem_in.rpt` 和 `smem_out.rpt` 看
+  BRAM 的输入和返回，`warp_wait.rpt` 看重发等待标志。把这四组路径和整核的
+  `route_timing.rpt` 对照起来，见 [R5 验收记录](plan.md#r5-验收记录)。
 - **L1**（`SK_l1_cache`）：数据阵列按"整行 512 bit 一个读口 + 一个写口"写，综合
   会给 BRAM；逐出的脏行先读进寄存器再按 beat 流出，填充也是先收集满一行再写回阵列。
   命中路径 = 发读地址 + tag 比较（组合）→ 下一拍数据 → 再一拍回 beat，别把 tag
@@ -179,16 +188,18 @@ cmp build/fetch/warp4.csv build/fetch/trace.csv
 - 轮询扫描不能在"第一条没准备好的 warp"上停下：卡住的 warp 只应该被跳过，不能挡住它
   后面已经 ready 的 warp。P3 在这里踩过一次——顺手加停顿归因时把扫描写成了遇阻即停，
   4 warp 的 matmul 用例 IPC 从 0.72 掉到 0.65。
-- scoreboard 的位在"请求最后一条 lane 做完"那一拍清，同一拍译码的指令还会看到旧值、
-  再重发一次，这样数据一定已经进了寄存器堆；提前一拍清就会出现偶发的"读到旧值"。
-- `LDG`、`LDS` 和流水线提交共用每个 warp 的写口。不同 warp 可以同拍写，
-  同一 warp 冲突时优先提交，LSU 保留数据再试。`lsu_wb_stall` 在 LSU 空闲时也可能
-  为 1。检查 `LDS` 是否真的被挡住，还要看 `u_lsu.svc_q == ST_SMEM_WAIT`，
-  下一拍核对 `lsu_wb_mask`、目标寄存器及数据，见[波形示例](plan.md#r2-寄存器堆)。
-- 多周期访存（shared 的分轮、global 的合并/L1）里，"原地等"的状态必须把所有 fed
-  给存储器的地址保持住：只要那些地址是"从当前状态组合算出来"的，等一拍就会变成别的
-  地址，读口已经把正确的数据冲掉了（P5 在 shared 的 bank 读口上踩过）。要么在等待
-  状态里继续驱动同一组地址，要么把读数据先锁进寄存器。
+- 先看指令在 S3 需要哪一个值。旧 load 最后一组数据写回当拍，读它的指令仍会
+  重发，只覆盖它的指令已经可以通过。对比 `make shapes` 生成的 `alias.s` 中两次写
+  r8 和两次写 r9 的 `LDS`。第二条 `LDS r8,[r8]` 还要读 r8 作为地址。
+  若把所有 `clear_i` 一律当成可以读，会从旧地址取数。
+- 在共享内存入口看 `smem_valid`。只有它为 1 时，`smem_req_mask` 才选定这一轮
+  的代表，`smem_we` 才区分读写。读结果下一拍用 `u_smem.read_bank_q` 选择 bank，
+  不能再用实时地址。连续两拍不同 warp 访问不同 bank 时最容易看出这个问题。
+- 看写口冲突要同时检查返回数据是否有效。共享侧用
+  `u_lsu.read_q && sm_wb_stall`，全局侧用 `c2l_rvalid && !c2l_rready`。
+  仅看 warp 编号相同容易误报空闲口。共享侧停顿时读数据、bank 映射和返回标签都应保持。
+  [仿真检查器](../tb/tb_lsu_checks.sv)按进入 EX 的顺序检查队首，逐 lane 检查返回
+  掩码、目标寄存器和实际写口，并在屏障放行时要求所有槽和 scoreboard 均为空。
 - 取指越界（`PC_OOB`）在 S3 判：这条指令直接丢掉、报错，trap 记的是被取的那个地址
   （黄金模型也是"PC 不前进"这个语义）。
 
@@ -199,10 +210,11 @@ cmp build/fetch/warp4.csv build/fetch/trace.csv
 `build/wave/perf_mask/state.json`。在 `u_core.u_perf.retired_i` 为 1 的上升沿
 采样 `lanes_i`。16 次退休依次读到 `4 4 4 4 / 2 2 2 2 / 4 4 2 0 / 0 0 2 4`，
 合计 40。三条 `FMA` 各贡献 2、2、0 个 lane。最后两次访存被谓词全部屏蔽，
-没有新共享请求。两次译码重发只增加发射数，最终 `18 = 16 + 2`。PC 5 的
-`LDS` 在第 20 拍发射、第 22 拍发现槽位被占用、第 26 拍重发。PC 6 的 `FMA`
-在第 32 拍发现数据依赖、第 38 拍重发。全程
-`18 次发射 + 53 拍流水 + 8 拍等访存 + 1 拍无 RUN + 258 拍结束写回 = 338 拍`。
+没有新共享请求。第 19 拍 PC 4 的 `STS` 进槽，第 21、22 拍依次写 lane 1 和 0。
+第 22 拍 PC 5 的 `LDS` 正在译码，旧槽本拍可释放，所以第 23 拍顺利入槽。
+第 26 拍 PC 6 的 `FMA` 要用读结果，发现依赖后重发。第 27 拍最后一个 lane 写回，
+第 28 拍同一条 `FMA` 再次发射。全程只有一次重发，`17 = 16 + 1`。
+核内共 `17 次发射 + 51 拍流水 + 1 拍等访存 + 1 拍无 RUN + 258 拍结束写回 = 328 拍`。
 
 再看四个 warp 共用 LSU 的情况。执行下面的命令可复现 `make bench` 中
 `mixed` 延迟 20 拍的那一行。`make wave` 的默认 AXI 额外延迟是 2 拍，
@@ -226,19 +238,54 @@ cargo run --quiet --manifest-path tools/Cargo.toml --bin skein-case -- \
 |---:|---|---|---|---|---|
 | 36 | W0 PC 9 | — | `1110` | `0000` | 第一条 `LDG` |
 | 37 | W1 PC 15 | — | `1101` | `0000` | 独立的 `LDS` 紧随其后 |
-| 44 | W0 PC 11 | — | `1110` | `0000` | 发射读取 `r6` 的加法 |
-| 46 | W2 PC 11 | W0 PC 11 | `1011` | `0000` | W0 发现 `r6` 未就绪，回退 PC。W2 同时发射，计一次发射 |
-| 48 | — | W2 PC 11 | `1100` | `0011` | W0、W1 已等待，W2、W3 在流水里，算 `stall_mixed` |
-| 50 | — | — | `0000` | `1111` | 全部在等，算 `stall_mem` |
-| 68 | — | — | `0000` | `1111` | R 已有效，核侧还要拆包，调度器仍在等 |
-| 82 | W0 PC 11 | — | `0000` | `1110` | W0 再次发射同一条加法 |
-| 84 | — | — | `0001` | `1110` | `u_perf.lds_txn_i` 为 1，W1 的共享读完成 |
-| 86 | W1 PC 17 | — | `0000` | `1100` | W1 重新发射加法，W0 同拍提交 |
+| 41 | W1 PC 16 | — | `1101` | `0000` | W0 的 `gm_req_start` 拉高 |
+| 43 | W3 PC 16 | — | `0111` | `0000` | W1 的第一条共享读已完成 |
+| 46 | W2 PC 11 | W0 PC 11 | `1011` | `0000` | W0 的 r6 未就绪。W2 同时发射，计一次发射 |
+| 48 | — | W2 PC 11 | `1110` | `0001` | W0 已等待，三条 warp 在流水里，算 `stall_mixed` |
+| 49 | W1 PC 18 | — | `1000` | `0101` | W0、W2 等访存，W1 继续循环 |
+| 63 | W3 PC 16 | — | `0010` | `0101` | 仍在等 R，同时 W1 的第二次共享读完成 |
+| 65 | W1 PC 17 | — | `1000` | `0101` | W3 的第二次共享读也在等 R 期间完成 |
+| 80 | — | — | `1010` | `0101` | W0 最后一组数据写回，`gm_done` 拉高 |
+| 81 | W0 PC 11 | — | `1000` | `0100` | W0 重发加法，合并器同时启动 W2 的请求 |
 
-完整波形里，`warp_lsu_busy` 非零的 18,000 拍中有 4,793 拍同时发射。
-`m_axi_rready_o && !m_axi_rvalid_i` 的 8,000 拍中有 2,789 拍同时发射，
-却没有一拍完成共享读。R5 若把两条路径分开调度，可以先检查这个交集是否开始出现，
-再看总周期。计数器只给出各自的总数，求交集需逐拍看波形。
+完整波形里，`warp_lsu_busy` 非零的 16,001 拍中有 4,396 拍同时发射。
+`m_axi_rready_o && !m_axi_rvalid_i` 的 8,000 拍中有 2,594 拍同时发射，
+200 拍还出现了 `u_perf.lds_txn_i`。R4 同一程序在这段等待里也有 2,789 次发射，
+却没有完成一次共享读。只比较等待期间的发射数，容易把后来需要重发的工作也算作进展。
+R4 有 800 次重发，R5 有 400 次，两版都退休 4,040 条 warp 指令。
+
+#### 1.9.2 两条 warp 怎样共用写口
+
+运行 `make lsu`，打开 `build/lsu/lsu_overlap-20.csv`。每行对应一个 `S_RUN` 周期。
+事件列记录 warp 编号，`-1` 表示本拍没有该事件。`done` 是按 warp 置位的十进制掩码，
+`r_wait` 和 `release` 是布尔值。这里的 `done` 指请求完成，与主机读到的整核完成不同。
+
+[程序](../cases/directed/lsu_overlap.s)让 W0 读一条未命中的全局缓存行，W1 执行三次
+四路冲突的共享读。两个 warp 各自做独立加法，最后在同一个 `BAR` 会合。
+可用同一个镜像把 CSV 和波形上的写口对起来。
+
+```bash
+make lsu tb-trace
+dir=build/lsu/lsu_overlap
+build/obj_core_trace/tb_core_trace --image "$dir/lsu_overlap.bin" --bdim 8 \
+    --gmem-init 0 "$dir/lsu_overlap.gmem.0.bin" --smem-init 0 "$dir/lsu_overlap.smem.1.bin" \
+    --axi-rd-latency 20 --axi-wr-latency 20 --dump-lsu build/lsu/check.csv \
+    --dump-wave build/lsu/overlap.fst
+cmp build/lsu/check.csv build/lsu/lsu_overlap-20.csv
+```
+
+| 读延迟 | 拍 | 应看到的信号 | 为什么要查 |
+|---:|---:|---|---|
+| 20 | 28–47 | `r_wait=1`，其中 31、39、47 拍均有 `sm_wb=1, done=2` | 等 R 的 20 拍里 W1 完成三次读 |
+| 20 | 29 | `commit=1, sm_hold=1, sm_issue=-1, sm_wb=-1` | W1 的加法先写，暂停下一轮，不能覆盖正在等的读数据 |
+| 20 | 30 | `sm_wb=1, sm_issue=1` | 补写 lane 1 的结果，同时给 lane 0 发地址 |
+| 20 | 52、60、65、66 | W1 到屏障、W0 全局读完成、W0 到屏障、放行 | 等最后一个 warp 到达再放行 |
+| 0 | 40、41 | W0 的 `commit` 和 `gm_hold` 同拍，下一拍 `gm_wb=0` | 全局返回也会遇到写口冲突 |
+| 7 | 47 | `gm_wb=0, sm_wb=1, done=3` | 两组 GPR 同拍写，两个请求同时完成 |
+
+最后两行分别看 `lsu_overlap-0.csv` 和 `lsu_overlap-7.csv`。改变延迟是为了改变
+返回相对提交的相位。[自动测试](../tb/test_lsu.py)检查事件关系和逐 lane 的数值，
+不把上表的绝对周期当作固定接口。
 
 ### 1.10 禁止事项速查
 
