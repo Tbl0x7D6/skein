@@ -11,6 +11,8 @@ R1 加入了[连续启动、协议和扩展形状验证](docs/plan.md#r1-验收�
 R2 改用 [LUTRAM 寄存器堆](docs/plan.md#r2-寄存器堆)，保留三个组合读口和独立调试读口。
 R3 加入[性能计数与固定工作量基准](docs/plan.md#r3-性能计数与基准程序)，
 用五版整数矩阵乘演示寄存器复用、共享内存分轮和全局写合并。
+R4 [缩短取指流水](docs/plan.md#r4-取指与调度)，普通指令的同一 warp 发射间隔从
+5 拍减到 4 拍。4 个 warp 已能填满纯算术的发射口，增加 warp 的收益取决于访存等待。
 
 ## 快速上手
 
@@ -33,7 +35,9 @@ make synth SYN_LANES=4                                           # Vivado 独立
 make impl                                                       # Vivado 独立布局布线 SK_afu，默认 4×4、5 ns
 make m5                                                          # M5 对照：base / coal / full 三种内存配置
 make bench                                                       # 4×4 运行 13 个程序，扫描三档 AXI 延迟，另验随机矩阵
-make -j4 regress                                                # Rust、RTL lint、对拍、协议、形状、bench 和构建检查
+make fetch                                                       # 包含 bench，逐拍检查 1–4 个活跃 warp 的发射
+make bench-4x8                                                   # 4×8，比较 16 和 32 线程平分同样的工作
+make -j4 regress                                                # Rust、RTL lint、对拍、协议、形状、取指、两种容量的基准和构建检查
 ```
 
 上板：
@@ -46,9 +50,14 @@ KERNEL_FREQ=150 ./syn/u250/build_xclbin_alt.sh build/u250_150 syn/u250/link_slr2
 sudo sw/runtime/skein_run --xclbin <xclbin> --image <vecadd.bin> --workload vecadd
 ```
 
-`make bench` 生成 `build/bench/report.md` 和 `report.csv`。每组固定 16 线程和工作量，
-用 `perf.cycles` 计算核内吞吐。第一次读报告可以跟着[波形示例](docs/practice.md#191-用波形核对计数)
-区分发射空拍、译码重发和可重叠的访存等待。
+第一次看流水线，运行 `make fetch` 后对照 `build/fetch/warp1.csv` 和
+`build/fetch/warp4.csv`。两份记录中 W0 都在第 0、4、8 拍发射，看看中间三拍谁在工作。
+[工程手册](docs/practice.md#19-多-warp-流水线的实现注意)还给出了沿波形跟踪 PC 和指令的方法。
+
+`make bench` 生成 `build/bench/report.md` 和 `report.csv`，固定 16 线程和工作量，
+用 `perf.cycles` 计算核内吞吐。`make bench-4x8` 的两份报告在
+`build/bench-4x8/16/` 和 `build/bench-4x8/32/`。读报告时可跟着
+[波形示例](docs/practice.md#191-用波形核对计数)区分发射空拍、译码重发和可重叠的访存等待。
 
 `make rtl-sim` 默认对拍 51 个用例。测试台通过 AXI-Lite 写入程序和参数、启动、
 轮询完成并读回状态。每项结果的 `cycles` 包含轮询开销。加 `--stats` 可看核内

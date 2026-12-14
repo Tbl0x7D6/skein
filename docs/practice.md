@@ -50,7 +50,7 @@ end
 
 - 用 `always_comb`，所有分支必须赋值（否则综合出 latch）。
 - 不用 `always @(*)` 加不完整赋值。
-- 禁止组合环；跨模块的组合路径只允许出现在叶子模块内部。
+- 禁止组合环。跨模块组合路径要明确起点和终点，按布线后的时序报告决定是否再打拍。
 - 三目运算符能表达清楚的，就用连续赋值 `assign`。
 
 ### 1.5 状态机
@@ -71,6 +71,9 @@ end
   留意终点是数据、地址、写使能还是有效位寄存器。全核最慢路径另查 `route_timing.rpt`。
 - **硬存储块**　U250 上 shared memory 和 L1 数据阵列使用 BRAM，4096 × 32 位
   的 IMEM 推断为一个 URAM288。检查存储资源时同时看 `RAMB36` 和 `URAM`。
+  取指时同时查 `fetch_addr.rpt`（核内到 IMEM 地址脚，排除主机装载）、
+  `fetch_data.rpt`（IMEM 读出到下一组寄存器）、`fetch_oob.rpt`（PC 越界比较）。
+  先找起点、终点和 setup 余量，再查全核最慢路径，避免把某条局部路径的余量当作全核余量。
 - **多 bank shared**（`SK_smem`）：bank 数 = lane 数，一个 bank 一个写口 + 一个同步
   读口，读地址就是本轮那条 lane 的地址。测试台的主机口（装初态 / 读快照）**借道**
   bank 的端口，只在核空闲时用；给主机读的地址和 lane 的地址要显式二选一，别让主机
@@ -80,10 +83,10 @@ end
   命中路径 = 发读地址 + tag 比较（组合）→ 下一拍数据 → 再一拍回 beat，别把 tag
   比较串到数据回来之后，那样命中要 3 拍。
 
-BRAM 推断模板：
+同步读写 RAM 的推断模板
 
 ```systemverilog
-// 同步读 + 同步写 → 综合成 BRAM
+// 同步读 + 同步写，具体资源由综合工具选择
 always_ff @(posedge clk) begin
     if (we) begin
         mem[addr_w] <= data_in;
@@ -136,8 +139,8 @@ puts [llength [lsearch -all -glob $ends */u_regfile/*/WE]]
   满足），硬件只取 lane 0 的读数据、不做检查——一致性检查放在黄金模型里当断言。
 - `M` 的写入者有 `MREST`（GPR -> `M`，汇编器用它重聚）、`MCLR.P`（`M &= ~p`，
   break/continue 的"跳过本轮剩余部分"）和 `.PM`（同拍写 `rd` 和 `M`，用旧 `M` 算）。
-- 统一分支（`BRZ/BRNZ`/`JMP`）在执行级解析，读的是 lane 0 的 GPR；每条 warp 最多一条
-  指令在流水里，所以不需要清年轻指令（`x_npc` 直接写回这条 warp 的 PC）。
+- 统一分支（`BRZ/BRNZ`/`JMP`）在执行级解析，读的是 lane 0 的 GPR。分支改写
+  取指 PC 时该 warp 仍在忙，下一拍才可能发出后继指令。
 - `BAR` 的完整 mask 由硬件在运行时检查：`M` 不等于完整 mask 就报 `BAR_INCOMPLETE`。
   v0.1 的汇编器不做静态检查（见 [plan.md](plan.md) 的 P0）。
 - 调试时用只读扫描口选择 GPR、`M` 或谓词。`dbg_wid_i` 和 `dbg_lane_i` 选择线程。
@@ -145,16 +148,34 @@ puts [llength [lsearch -all -glob $ends */u_regfile/*/WE]]
 
 ### 1.9 多 warp 流水线的实现注意
 
-- 取指要两级寄存器：`SK_imem` 是同步读，地址给出一拍后指令才出来。PC 必须和指令走
-  同一条路径进 IF/ID（`f1` → `f2`），否则译码拿到的是"下一条的 PC + 上一条的指令"——
-  错位不会报错，只会让分支目标整体错一拍。
+先对照[五级流水图](design.md#7-流水线)看 W0。用 `make fetch` 生成
+`build/fetch/warp4.csv`，第一条发射记作第 0 拍，PC 单位为指令字。比较
+`warp1.csv` 与 `warp4.csv`，W0 的发射都在第 0、4、8 拍。单 warp 时中间三拍
+无法发射，四个 warp 时依次由 W1、W2、W3 填入。CSV 只保留有效发射，空拍看相邻
+`cycle` 的差。要看一条指令如何穿过流水线，可以重放同一个二进制。
+
+```bash
+make tb-trace
+build/obj_core_trace/tb_core_trace --image build/bench/latency-20/alu/alu.bin \
+    --bdim 16 --dump-issue build/fetch/trace.csv --dump-wave build/alu.fst
+cmp build/fetch/warp4.csv build/fetch/trace.csv
+```
+
+- 第 0 拍看 `issue_valid / issue_wid / fetch_pc`。同一个上升沿，IMEM 采样
+  `fetch_pc`，`f1` 保存请求标签。第 1 拍 `insn_f / pc_oob_f` 要配 `f1_pc_q / f1_wid_q`。
+  此时调度器已选中 W1，直接拿当前的 `issue_wid` 会给 W0 的指令贴上 W1 的编号。
+  第 2 拍看 `ifid_*_q`，第 3 拍看 `idex_*_q`，第 4 拍同时看 `exwb_*_q` 和下一次发射。
+- [取指检查器](../tb/tb_fetch_checks.sv)在测试台中记录装载口写入的指令，按发射顺序
+  独立延迟 PC 和 warp 编号，对照 IF/ID、ID/EX、提交编号和有效位。它按该 warp
+  上次提交的下一 PC 检查后续译码。重发不会更新期望 PC，trap 后的下一拍必须清空
+  流水。检查器依赖 RTL 给出的分支结果，分支语义另由黄金模型对拍。
 - PC 的更新必须逐 warp 写：发射（+1）、重发（回退）、分支（跳目标）三件事各改各的
   warp，不能写成 `if (issue) … else if (replay) …`。写成全局 if/else 时，只要同一拍
   有别的 warp 发射，重发的 PC 回退就被吃掉，那条 warp 会静默跳过一条指令。
 - 重发（replay）只丢 S3 那条指令、回退 PC，不动别的状态：所有写（寄存器、谓词、`M`、
   访存请求）都在 S4/S5，所以重发天生没有副作用。
-- `BAR`/`EXIT` 要等提交（S5）才能让 warp 再发射：它们到提交级才改 warp 状态，早放出去
-  会让 warp 取到 `EXIT` 后面那条已经越过程序末尾的 PC，假报 `PC_OOB` 把别的 warp 带走。
+- `BAR`/`EXIT` 保持 busy 到提交（S5），之后由调度器的 BAR / DONE 状态阻止发射。
+  提前释放会让 warp 取到 `EXIT` 后面的 PC，可能误报 `PC_OOB`。
 - 轮询扫描不能在"第一条没准备好的 warp"上停下：卡住的 warp 只应该被跳过，不能挡住它
   后面已经 ready 的 warp。P3 在这里踩过一次——顺手加停顿归因时把扫描写成了遇阻即停，
   4 warp 的 matmul 用例 IPC 从 0.72 掉到 0.65。
@@ -178,7 +199,10 @@ puts [llength [lsearch -all -glob $ends */u_regfile/*/WE]]
 `build/wave/perf_mask/state.json`。在 `u_core.u_perf.retired_i` 为 1 的上升沿
 采样 `lanes_i`。16 次退休依次读到 `4 4 4 4 / 2 2 2 2 / 4 4 2 0 / 0 0 2 4`，
 合计 40。三条 `FMA` 各贡献 2、2、0 个 lane。最后两次访存被谓词全部屏蔽，
-没有新共享请求。两次译码重发只增加发射数，最终 `18 = 16 + 2`。
+没有新共享请求。两次译码重发只增加发射数，最终 `18 = 16 + 2`。PC 5 的
+`LDS` 在第 20 拍发射、第 22 拍发现槽位被占用、第 26 拍重发。PC 6 的 `FMA`
+在第 32 拍发现数据依赖、第 38 拍重发。全程
+`18 次发射 + 53 拍流水 + 8 拍等访存 + 1 拍无 RUN + 258 拍结束写回 = 338 拍`。
 
 再看四个 warp 共用 LSU 的情况。执行下面的命令可复现 `make bench` 中
 `mixed` 延迟 20 拍的那一行。`make wave` 的默认 AXI 额外延迟是 2 拍，
@@ -200,18 +224,19 @@ cargo run --quiet --manifest-path tools/Cargo.toml --bin skein-case -- \
 
 | 拍 | 发射 | 译码重发 | busy | wait | 这一拍怎么看 |
 |---:|---|---|---|---|---|
-| 45 | W0 PC 9 | — | `1110` | `0000` | 第一条 `LDG` |
-| 46 | W1 PC 15 | — | `1101` | `0000` | 独立的 `LDS` 紧随其后 |
-| 58 | W3 PC 17 | W0 PC 11 | `0111` | `0000` | 调度端算一次发射。译码端 W0 读 `r6` 太早，同时 AXI 在等 R |
-| 59 | — | W1 PC 17 | `1110` | `0001` | W0 已转入等待，另三个还在流水里，算 `stall_mixed` |
-| 62 | — | — | `0000` | `1111` | 全部在等，算 `stall_mem` |
-| 78 | — | — | `0000` | `1111` | R 已有效，核侧还要拆包，调度器仍在等 |
-| 92 | W0 PC 11 | — | `0000` | `1110` | W0 再次发射同一条加法 |
-| 94 | — | — | `0001` | `1110` | `u_perf.lds_txn_i` 为 1，W1 的共享读完成 |
-| 96 | W1 PC 17 | — | `0001` | `1100` | W1 重新发射加法 |
+| 36 | W0 PC 9 | — | `1110` | `0000` | 第一条 `LDG` |
+| 37 | W1 PC 15 | — | `1101` | `0000` | 独立的 `LDS` 紧随其后 |
+| 44 | W0 PC 11 | — | `1110` | `0000` | 发射读取 `r6` 的加法 |
+| 46 | W2 PC 11 | W0 PC 11 | `1011` | `0000` | W0 发现 `r6` 未就绪，回退 PC。W2 同时发射，计一次发射 |
+| 48 | — | W2 PC 11 | `1100` | `0011` | W0、W1 已等待，W2、W3 在流水里，算 `stall_mixed` |
+| 50 | — | — | `0000` | `1111` | 全部在等，算 `stall_mem` |
+| 68 | — | — | `0000` | `1111` | R 已有效，核侧还要拆包，调度器仍在等 |
+| 82 | W0 PC 11 | — | `0000` | `1110` | W0 再次发射同一条加法 |
+| 84 | — | — | `0001` | `1110` | `u_perf.lds_txn_i` 为 1，W1 的共享读完成 |
+| 86 | W1 PC 17 | — | `0000` | `1100` | W1 重新发射加法，W0 同拍提交 |
 
 完整波形里，`warp_lsu_busy` 非零的 18,000 拍中有 4,793 拍同时发射。
-`m_axi_rready_o && !m_axi_rvalid_i` 的 8,000 拍中有 2,790 拍同时发射，
+`m_axi_rready_o && !m_axi_rvalid_i` 的 8,000 拍中有 2,789 拍同时发射，
 却没有一拍完成共享读。R5 若把两条路径分开调度，可以先检查这个交集是否开始出现，
 再看总周期。计数器只给出各自的总数，求交集需逐拍看波形。
 
@@ -221,7 +246,7 @@ cargo run --quiet --manifest-path tools/Cargo.toml --bin skein-case -- \
 |---|---|
 | latch（不完整 if/case） | `always_comb` 全赋值 |
 | 异步复位 | 同步复位 |
-| 跨模块组合路径 | 输出端打拍 |
+| 未核实时序的跨模块组合路径 | 明确寄存器边界，检查布线后余量 |
 | `#delay` 等仿真专用语法 | testbench 里用，RTL 里禁用 |
 | 同一信号多驱动 | 单一驱动源 |
 | 用 `integer` 做可综合循环变量 | `genvar` / `for` + 常量边界 |
