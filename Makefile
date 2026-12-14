@@ -17,8 +17,9 @@ MEM_MODES := base coal full
 MEM_DEFS_base := -DSK_COALESCE=0 -DSK_L1=0
 MEM_DEFS_coal := -DSK_COALESCE=1 -DSK_L1=0
 MEM_DEFS_full :=
-TB_SRCS  := tb/tb_top.sv tb/tb_axi_mem.sv tb/tb_axil_host.sv tb/tb_fetch_checks.sv
-PROTOCOL_SRCS := tb/tb_protocol_checks.sv tb/tb_fetch_checks.sv tb/tb_protocol.cpp
+CORE_CHECKS := tb/tb_fetch_checks.sv tb/tb_lsu_checks.sv
+TB_SRCS  := tb/tb_top.sv tb/tb_axi_mem.sv tb/tb_axil_host.sv $(CORE_CHECKS)
+PROTOCOL_SRCS := tb/tb_protocol_checks.sv $(CORE_CHECKS) tb/tb_protocol.cpp
 TB_DEPS  := $(RTL_SRCS) $(RTL_HEADERS) $(TB_SRCS) tb/tb_core.cpp sw/runtime/skein_abi.h Makefile
 RTL_TOP  ?= SK_core
 TB_TOP   ?= tb_top
@@ -29,7 +30,7 @@ CASES    ?= cases
 CASE     ?=
 WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
-.PHONY: help asm sim test lint rtl-lint rtl-sim regfile protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare regress clean
+.PHONY: help asm sim test lint rtl-lint rtl-sim regfile lsu protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare regress clean
 .PHONY: bench bench-prepare bench-4x8 bench-4x8-prepare fetch
 
 help:
@@ -40,6 +41,7 @@ help:
 	@echo "make rtl-lint        verilator --lint-only 查 RTL"
 	@echo "make rtl-sim         编译 Verilator 模型，跑 $(CASES)/ 的用例，与黄金模型对拍"
 	@echo "make regfile         寄存器堆四读口、清零和随机掩码写检查"
+	@echo "make lsu             检查共享访存轮次、并行回写、写口背压和屏障"
 	@echo "make protocol        连续启动、AXI 背压和错误注入（base/coal/full）"
 	@echo "make shapes          按 SHAPE 扫描所有线程，逐寄存器对拍 4×4、4×8、8×4"
 	@echo "make tb-trace        编译带 FST 波形的模型：tb_core_trace --dump-wave <file.fst>"
@@ -51,7 +53,7 @@ help:
 	@echo "make bench-4x8       4×8 以 16、32 线程平分相同工作量，报告在 $(BUILD)/bench-4x8/"
 	@echo "make fetch           运行 bench，再逐拍检查 1–4 个 warp 的发射序列，记录在 $(BUILD)/fetch/"
 	@echo "make build-check     检查构建依赖、失败退出码和打包脚本，无需 Vivado"
-	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + protocol + shapes + fetch + bench-4x8 + build-check"
+	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + lsu + protocol + shapes + fetch + bench-4x8 + build-check"
 	@echo "make clean           清理构建产物"
 
 $(BUILD):
@@ -188,10 +190,16 @@ bench-4x8: bench-4x8-prepare $(BUILD)/obj_4x8/tb_core
 fetch: bench
 	python3 tb/test_fetch.py $(RTL_TB) $(BUILD)/bench/latency-20/alu/alu.bin $(BUILD)/fetch
 
+lsu: bench
+	$(CARGO) run --quiet --manifest-path tools/Cargo.toml --bin skein-case -- \
+	    --rtl-tb $(RTL_TB) --work-dir $(BUILD)/lsu --axi-latency 20 --require-all \
+	    cases/directed/lsu_overlap.toml
+	python3 tb/test_lsu.py $(RTL_TB) $(BUILD)/lsu $(BUILD)/bench/latency-20
+
 build-check:
 	bash tb/test_build.sh
 
-regress: lint test rtl-lint rtl-sim regfile protocol shapes fetch bench-4x8 build-check
+regress: lint test rtl-lint rtl-sim regfile lsu protocol shapes fetch bench-4x8 build-check
 
 clean:
 	rm -rf $(BUILD) obj_dir tools/target

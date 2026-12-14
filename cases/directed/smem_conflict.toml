@@ -12,7 +12,7 @@ words = [0x55]
 [[check]]
 space = "smem"
 addr = 64
-words = 4
+words = 13
 
 [[check]]
 space = "smem"

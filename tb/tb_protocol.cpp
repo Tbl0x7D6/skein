@@ -16,7 +16,8 @@ using Word = uint32_t;
 constexpr Word CTRL = 0, GRID = 0x10, BLOCK = 0x14, PTR_A = 0x18;
 constexpr Word IMEM_ADDR = 0x38, IMEM_DATA = 0x3c, IMEM_WE = 0x40, STATUS = 0x44;
 constexpr Word DBG_ADDR = 0x4c, DBG_DATA = 0x54;
-constexpr Word OK = 0, BAD_INSN = 1, GMEM_OOB = 4, PC_OOB = 6, BAD_LAUNCH = 7;
+constexpr Word OK = 0, BAD_INSN = 1, UNALIGNED = 2, SMEM_OOB = 3, GMEM_OOB = 4;
+constexpr Word PC_OOB = 6, BAD_LAUNCH = 7;
 constexpr Word EXIT = 0x0400003a, BAR = 0x0200003a, NOP = 0x3a, BAD = 0x3b;
 constexpr Word LOAD = 0x62, LOAD64 = 0x04000062;  // LDG r1,[r0] / [r0+64]
 constexpr Word STORE = 0x63, SET42 = 0x02a00050;  // STG [r0],r1 / ADDI r1,r0,42
@@ -262,6 +263,41 @@ int main(int argc, char** argv) {
         b.run({EXIT});
         expect(b.debug(0x59), 0, "异常重启清零 drain_cycles");
         expect(b.debug(0x5b), 0, "异常重启清零 axi_resp_wait");
+    });
+    test("共享读异常时排空另一 warp 的 AXI 读", [&] {
+        b.write(BLOCK, 8);
+        mem.rd_delay = 120;
+        mem.fail_r = true;
+        // W0 等 LDG。W1 跳到 PC 5，等 AR 握手后才执行未对齐的 LDS r2,[r0+1]。
+        b.run({0x00001079, 0x00001871, LOAD, BAR, EXIT, NOP, NOP, NOP, 0x001000a0, BAR, EXIT},
+              UNALIGNED);
+        expect(b.debug(0x2a), 1, "共享读异常 warp");
+        expect(b.debug(0x2b), 9, "共享读异常 PC");
+        expect(mem.reads, 1, "排空期间不能发新请求");
+        check(b.debug(0x59) > 0 && !mem.busy(), "AXI 读没有完成异常排空");
+        mem.fail_r = false;
+        mem.words[16] = 88;
+        b.write(BLOCK, 4);
+        b.run({LOAD64, EXIT});
+        expect(b.debug(1), 88, "重启后全局读");
+        expect(b.debug(0x29), 0, "重启后清除异常");
+    });
+    test("整条 STS 先检查所有 lane", [&] {
+        b.d.smem_ld_addr = 0;
+        b.d.smem_ld_wdata = 0x5a17;
+        b.d.smem_ld_we = 1;
+        b.tick();
+        b.d.smem_ld_we = 0;
+        // r3 = (lane << 15) + (lane & 2)。lane 0 合法，lane 1 越界，lane 2 未对齐。
+        // 先遇到的越界优先，lane 0 的合法写也不能生效。
+        b.run({0x00000879, 0x00f00893, 0x002008d1, 0x000310c0, 0x00001861, EXIT}, SMEM_OOB);
+        expect(b.debug(0x2b), 5, "STS 异常 PC");
+        expect(b.debug(0x38), 0, "STS 不应生效");
+        b.d.smem_rd_addr = 0;
+        b.d.smem_rd_en = 1;
+        b.tick();
+        expect(b.d.smem_rd_data, 0x5a17, "合法 lane 也不应写入");
+        b.d.smem_rd_en = 0;
     });
     test("四个 warp 报错后只启动一个 warp", [&] {
         b.write(BLOCK, 16);

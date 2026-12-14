@@ -11,15 +11,17 @@ cd "$tmp"
 export PATH="$tmp/bin:$PATH"
 unset MAKEFLAGS MFLAGS MAKEOVERRIDES BUILD XO VIVADO BUILD_RC LINK_RC
 
-# 已构建时不重编。改头文件或取指检查器后，各种模型都应带断言重编。
+# 已构建时不重编。改头文件或核内检查器后，各种模型都应带断言重编。
 for model in obj_core/tb_core obj_core_trace/tb_core_trace obj_protocol_coal/tb_protocol obj_4x8/tb_core; do
     mkdir -p "build/${model%/*}"
     touch "build/$model"
     make -q "build/$model"
     make -n -W rtl/SK_config.vh "build/$model" | grep 'verilator --cc' >/dev/null
-    make -n -W tb/tb_fetch_checks.sv "build/$model" >fetch.log
-    grep -e '--assert' fetch.log >/dev/null
-    grep 'tb/tb_fetch_checks.sv' fetch.log >/dev/null
+    for checker in tb/tb_fetch_checks.sv tb/tb_lsu_checks.sv; do
+        make -n -W "$checker" "build/$model" >checker.log
+        grep -e '--assert' checker.log >/dev/null
+        grep -F "$checker" checker.log >/dev/null
+    done
 done
 make -n build/obj_regfile/tb_regfile | grep 'verilator --binary.*--assert' >/dev/null
 

@@ -12,7 +12,7 @@
 
         LI      r7, 256
         LDS     r8, [r7]            ; 同地址读：一轮里广播（初态 0x55）
-        LI      r9, 0x3333
+        ADDI    r9, r2, 300
         STS     [r7], r9            ; 同地址写：去重后 1 轮，最高 lane 胜
         LDS     r10, [r7]
         EXIT

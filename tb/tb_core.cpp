@@ -15,7 +15,7 @@
 //!           [--gmem-init ADDR FILE]... [--smem-init ADDR FILE]...
 //!           [--mem-window SPACE ADDR WORDS]... [--max-cycles N] [--trace]
 //!           [--axi-rd-latency N] [--axi-wr-latency N]
-//!           [--dump-state <file>] [--dump-wave <file.fst>] [--dump-issue <file.csv>]
+//!           [--dump-state <file>] [--dump-wave <file.fst>] [--dump-issue <file.csv>] [--dump-lsu <file.csv>]
 //!   tb_core --print-shape                      # 只打印核的形状，不跑
 //!
 //! 形状来自控制寄存器的 SHAPE（就是核的 `shape_o`）：warp 大小 `SK_NUM_LANES`、
@@ -153,6 +153,7 @@ struct Options {
     std::string state;
     std::string wave;
     std::string issue;
+    std::string lsu;
     long max_cycles = 200000;
     long bdim = -1;             // < 0 = 用满容量（0 是合法的"非法值"，要能原样传给硬件）
     long grid = 1;              // block 数（多 block 串行跑）
@@ -169,7 +170,7 @@ void usage() {
                  "[--gmem-init ADDR FILE]... [--smem-init ADDR FILE]... "
                  "[--mem-window SPACE ADDR WORDS]... [--max-cycles N] [--trace] "
                  "[--axi-rd-latency N] [--axi-wr-latency N] "
-                 "[--dump-state <file>] [--dump-wave <file.fst>] [--dump-issue <file.csv>]\n"
+                 "[--dump-state <file>] [--dump-wave <file.fst>] [--dump-issue <file.csv>] [--dump-lsu <file.csv>]\n"
                  "       tb_core --print-shape\n";
 }
 
@@ -288,6 +289,9 @@ bool parse_args(int argc, char** argv, Options& opt) {
         } else if (arg == "--dump-issue") {
             if (!need(1)) return false;
             opt.issue = argv[++i];
+        } else if (arg == "--dump-lsu") {
+            if (!need(1)) return false;
+            opt.lsu = argv[++i];
         } else if (arg == "--dump-wave") {
             if (!need(1)) return false;
             opt.wave = argv[++i];
@@ -414,6 +418,12 @@ int main(int argc, char** argv) {
 
     VerilatedContext context;
     context.commandArgs(argc, argv);
+    // LSU 的逐拍信号由绑定在 SK_core 上的仿真检查器采样。
+    if (!opt.lsu.empty()) {
+        const std::string arg = "+lsu_trace=" + opt.lsu;
+        const char* value = arg.c_str();
+        context.commandArgsAdd(1, &value);
+    }
     Vtb_top* dut = new Vtb_top{&context};
 
     // 复位状态：主机侧只驱动 AXI-Lite 命令口和内存的主机口
@@ -747,6 +757,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    dut->final();
     if (cycles >= opt.max_cycles) {
         std::cerr << opt.image << ": " << cycles << " 拍还没结束（status=" << status << "）\n";
         return 1;

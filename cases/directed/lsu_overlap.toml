@@ -1,0 +1,18 @@
+program = "lsu_overlap.s"
+warpsz = 4
+nwarp = 2
+block_dim = 8
+
+[[init]]
+space = "gmem"
+addr = 0
+words = [300, 301, 302, 303]
+
+[[init]]
+space = "smem"
+addr = 0
+words = [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115]
+
+[expect]
+status = "OK"
+barriers = 1

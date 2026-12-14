@@ -14,7 +14,7 @@ from sgemm64 import variants
 HERE = Path(__file__).resolve().parent
 DELAYS = (0, 20, 80)
 LDS_STRIDES = {"lds_broadcast": 0, "lds_linear": 1, "lds_conflict": 4}
-STS_STRIDES = {"sts_linear": 1, "sts_conflict": 4}
+STS_STRIDES = {"sts_broadcast": 0, "sts_linear": 1, "sts_conflict": 4}
 
 
 def program_path(case):
@@ -82,7 +82,9 @@ words = {list(range(101, 114))}
 """)
     for name, stride in STS_STRIDES.items():
         # warp 之间不能写到同一个字。保留空隙也一起读回，检查意外写入。
-        code = f"SREAD r1, S_TID\nSHLI r2, r1, {2 if stride == 1 else 4}\nADDI r1, r1, 1\n"
+        # 清掉 TID 低两位得到 4*wid 字节，同址写时最高活跃 lane 的值留下。
+        offset = f"SHLI r2, r1, {2 if stride == 1 else 4}" if stride else "ANDI r2, r1, -4"
+        code = f"SREAD r1, S_TID\n{offset}\nADDI r1, r1, 1\n"
         write(name, code + "STS [r2], r1\n" * repeats, f"""
 [[init]]
 space = "smem"
@@ -131,7 +133,7 @@ def check_work(name, state, threads):
         stride = STS_STRIDES[name]
         expected = [0] * (threads*4)
         for tid in range(threads):
-            expected[tid*stride] = tid + 1
+            expected[tid*stride if stride else tid//4] = tid + 1
         if state["mem"] != [{"space": "smem", "addr": 0, "words": expected}]:
             raise ValueError("共享写的数据或地址错误")
         check_fields(perf, sts_txn=800, sts_replay=2400 if stride == 4 else 0)
