@@ -42,6 +42,12 @@ for cargo in false true; do
     test ! -e build/bench/report.csv
     test ! -e build/bench/random/sgemm64/state.json
 done
+mkdir -p build/bench-4x8/{16,32}
+touch build/bench-4x8/{16,32}/report.{md,csv}
+if make bench-4x8 CARGO=false >bench-4x8.log 2>&1; then echo 'bench-4x8 漏报对拍失败'; exit 1; fi
+for report in build/bench-4x8/{16,32}/report.{md,csv}; do
+    test ! -e "$report"
+done
 
 cat > bin/vivado <<'PY'
 #!/usr/bin/env python3

@@ -1,4 +1,4 @@
-"""把四次改动展开成普通 Skein 汇编。固定 16 线程，每线程算 16 个 4×4 小块。"""
+"""把四次改动展开成普通 Skein 汇编。16 或 32 个线程平分 256 个 4×4 小块。"""
 
 from functools import lru_cache
 from pathlib import Path
@@ -16,12 +16,12 @@ COPY_ROWS = """\
         SREAD   r3, S_PTR_C
         SREAD   r4, S_TID
         SHLI    r4, r4, 2
-        LI      r5, 64              ; 同一线程相邻两次搬运相距 16 个字
+        LI      r5, {step}          ; 同一线程相邻两次搬运相距一个 block 的字数
         ADD     r6, r1, r4
         ADD     r7, r2, r4
         LI      r8, 16384
         ADD     r8, r8, r4
-        LI      r9, 256
+        LI      r9, {copies}
 copy:
         LDG     r10, [r6]
         ADD     r6, r6, r5
@@ -59,9 +59,15 @@ def dot_step(k, columns, rowmajor):
                 yield f"FMA r{1+i*4+j}, r{17+i}, r21"
 
 
-def tiles(unroll, columns=False, rowmajor=False):
+def tiles(threads, unroll, columns=False, rowmajor=False):
     """r25 为当前块的 A 或 B 偏移，r26 为剩余块数，r28 为 C 首地址。"""
     yield "SREAD r27, S_TID"
+    if threads == 32:
+        # 低四位仍指定行或列。高位把每个线程原有的 16 块平分给两组。
+        yield "; tid = S_TID % 16，S_TID >= 16 的线程从 t = 8 开始"
+        yield "ANDI r25, r27, 16"
+        yield "ANDI r27, r27, 15"
+        yield "SHLI r25, r25, 3"   # 8 块 × 4 字 × 4 B
     if columns:
         yield "; 第 t 块的坐标为 (4*t + i, tid + 16*j)"
         yield "SHLI r27, r27, 2"
@@ -73,8 +79,15 @@ def tiles(unroll, columns=False, rowmajor=False):
         yield "ADD r28, r28, r3"
         yield "SHLI r27, r27, 2"
         yield "LI r29, 4096"
-    yield "LI r25, 0"
-    yield "LI r26, 16"
+    if threads == 16:
+        yield "LI r25, 0"
+    elif columns:
+        # C 的起点前进 32 行，行主序 A 同样处理。转置 A 只前进 32 个字。
+        yield "SHLI r24, r25, 6"
+        yield "ADD r28, r28, r24"
+        if rowmajor:
+            yield "MOV r25, r24"
+    yield f"LI r26, {256 // threads}"
     yield "tile_loop:"
     for reg in range(1, 17):
         yield f"LI r{reg}, 0"
@@ -109,7 +122,9 @@ def tiles(unroll, columns=False, rowmajor=False):
     yield "EXIT"
 
 
-def programs():
+def programs(threads=16):
+    if threads not in (16, 32):
+        raise ValueError("分块只支持 16 或 32 线程")
     original = (HERE / "sgemm64.s").read_text()
     # 前三版与原版逐条共用到 BAR 为止的协作搬运。跳过只描述原版的文件头。
     lines = original.splitlines(keepends=True)
@@ -118,12 +133,13 @@ def programs():
     transpose = "".join(lines[begin:end+1])
     yield "sgemm64", original
     for name, prefix, body in (
-        ("tile", transpose, tiles(1)),
-        ("unroll", transpose, tiles(4)),
-        ("columns", transpose, tiles(4, columns=True)),
-        ("rowmajor", COPY_ROWS, tiles(4, columns=True, rowmajor=True)),
+        ("tile", transpose, tiles(threads, 1)),
+        ("unroll", transpose, tiles(threads, 4)),
+        ("columns", transpose, tiles(threads, 4, columns=True)),
+        ("rowmajor", COPY_ROWS.format(step=threads*4, copies=4096//threads),
+         tiles(threads, 4, columns=True, rowmajor=True)),
     ):
-        source = f"; {name}    int32 64×64，要求 block_dim = 16，grid = 1\n" + prefix + "\n"
+        source = f"; {name}    int32 64×64，要求 block_dim = {threads}，grid = 1\n" + prefix + "\n"
         for line in body:
             if line.endswith(":") or line.startswith(";"):
                 source += line + "\n"
@@ -133,10 +149,11 @@ def programs():
         yield name, source
 
 
-def write_cases(directory, randomize=False):
+def write_cases(directory, randomize=False, threads=16):
     """沿用原版的启动参数、矩阵地址、C 的哨兵和读回窗口。"""
     directory.mkdir(parents=True, exist_ok=True)
     spec = (HERE / "sgemm64.toml").read_text().split('program = "sgemm64.s"', 1)[1]
+    spec = spec.replace("nwarp = 4", f"nwarp = {threads//4}").replace("block_dim = 16", f"block_dim = {threads}")
     if randomize:
         for matrix, seed in zip("ab", SEEDS):
             spec = spec.replace(
@@ -144,7 +161,7 @@ def write_cases(directory, randomize=False):
                 f'gen = "random_i32"\nargs = {{ n = 4096, seed = {seed} }}',
             )
     cases = {}
-    for name, source in programs():
+    for name, source in programs(threads):
         (directory / f"{name}.s").write_text(source)
         case = directory / f"{name}.toml"
         case.write_text(f'program = "{name}.s"{spec}')

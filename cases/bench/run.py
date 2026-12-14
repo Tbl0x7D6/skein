@@ -1,4 +1,4 @@
-"""R3 固定工作量对照。用 make bench 生成汇编、RTL 快照、CSV 和阅读表。"""
+"""固定工作量对照。用 make bench 或 make bench-4x8 生成汇编、RTL 快照、CSV 和阅读表。"""
 
 import argparse
 import csv
@@ -17,8 +17,44 @@ LDS_STRIDES = {"lds_broadcast": 0, "lds_linear": 1, "lds_conflict": 4}
 STS_STRIDES = {"sts_linear": 1, "sts_conflict": 4}
 
 
-def micro_cases(directory):
-    """完整展开，避免循环分支改变发射间隔。所有程序都启动 4 个完整 warp。"""
+def program_path(case):
+    path = re.search(r'^program\s*=\s*"([^"]+)"', case.read_text(), re.M)[1]
+    return case.parent / path
+
+
+def mixed32(source):
+    """把原来每个 warp 的 200 次读拆为两组。W0..3 取偶数行，W4..7 取奇数行。"""
+    code = re.sub(r"\A(?:;.*\n)*", "; 32 线程，每个 warp 读 100 行\n", source)
+    code, init = re.subn(r"LI\s+r5,\s*200\b", """ANDI    r8, r1, 4
+        SHLI    r8, r8, 4
+        ADD     r3, r3, r8
+        LI      r5, 100""", code)
+    code, steps = re.subn(r"ADDI\s+r3,\s*r3,\s*64\b", "ADDI    r3, r3, 128", code)
+    if (init, steps) != (1, 2):
+        raise ValueError("检查 mixed.s 的循环次数和两个访存步长")
+    return code
+
+
+def kernel_cases(directory, threads):
+    """向量加用 BLOCK_DIM 跨步。混合访存需显式分配同一组 cache line。"""
+    cases = {"vecadd_stream": HERE / "vecadd_stream/vecadd_stream.toml",
+             "mixed": HERE.parent / "kernels/memory/mixed.toml"}
+    if threads == 16:
+        return cases
+    for name, template in cases.items():
+        code = program_path(template).read_text()
+        if name == "mixed":
+            code = mixed32(code)
+        (directory / f"{name}.s").write_text(code)
+        case = directory / f"{name}.toml"
+        rest = template.read_text().split("block_dim = 16", 1)[1]
+        case.write_text(f'program = "{name}.s"\nwarpsz = 4\nnwarp = 8\nblock_dim = 32{rest}')
+        cases[name] = case
+    return cases
+
+
+def micro_cases(directory, threads):
+    """完整展开，避免循环分支改变发射间隔。固定 32,000 次加法或 3,200 个访存字。"""
     cases = {}
 
     def write(name, code, data=""):
@@ -26,18 +62,19 @@ def micro_cases(directory):
         case = directory / f"{name}.toml"
         case.write_text(f'''program = "{name}.s"
 warpsz = 4
-nwarp = 4
-block_dim = 16
+nwarp = {threads//4}
+block_dim = {threads}
 {data}
 [expect]
 status = "OK"
 ''')
         cases[name] = case
 
-    write("alu", "ADDI r1, r1, 1\n" * 2000)
+    write("alu", "ADDI r1, r1, 1\n" * (32000 // threads))
+    repeats = 3200 // threads
     for name, stride in LDS_STRIDES.items():
         offset = f"SHLI r1, r1, {2 if stride == 1 else 4}" if stride else "ANDI r1, r1, 0"
-        write(name, f"SREAD r1, S_LANEID\n{offset}\n" + "LDS r2, [r1]\n" * 200, f"""
+        write(name, f"SREAD r1, S_LANEID\n{offset}\n" + "LDS r2, [r1]\n" * repeats, f"""
 [[init]]
 space = "smem"
 addr = 0
@@ -46,18 +83,17 @@ words = {list(range(101, 114))}
     for name, stride in STS_STRIDES.items():
         # warp 之间不能写到同一个字。保留空隙也一起读回，检查意外写入。
         code = f"SREAD r1, S_TID\nSHLI r2, r1, {2 if stride == 1 else 4}\nADDI r1, r1, 1\n"
-        write(name, code + "STS [r2], r1\n" * 200, """
+        write(name, code + "STS [r2], r1\n" * repeats, f"""
 [[init]]
 space = "smem"
 addr = 0
 gen = "fill"
-args = { n = 64, value = 0 }
+args = {{ n = {threads*4}, value = 0 }}
 [[check]]
 space = "smem"
 addr = 0
-words = 64
+words = {threads*4}
 """)
-    cases["mixed"] = HERE.parent / "kernels/memory/mixed.toml"
     return cases
 
 
@@ -67,7 +103,7 @@ def check_fields(perf, **expected):
             raise ValueError(f"{key} 期望 {want}，读到 {perf[key]}")
 
 
-def check_work(name, state):
+def check_work(name, state, threads):
     """核对 micro-kernel 和向量加的独立参考，返回实际工作的数量及单位。"""
     perf = state["perf"]
     if name == "vecadd_stream":
@@ -82,19 +118,19 @@ def check_work(name, state):
         return [lane[index] for warp in state["warps"] for lane in warp["gpr"]]
 
     if name == "alu":
-        if reg(1) != [2000] * 16:
+        if reg(1) != [32000 // threads] * threads:
             raise ValueError("连续 ADDI 未完成")
-        check_fields(perf, retired=2001*4, replay=0)
-        return 2000*16, "add"
+        check_fields(perf, retired=8000 + threads//4, replay=0)
+        return 32000, "add"
     if name in LDS_STRIDES:
         stride = LDS_STRIDES[name]
-        if reg(2) != [101 + (tid % 4)*stride for tid in range(16)]:
+        if reg(2) != [101 + (tid % 4)*stride for tid in range(threads)]:
             raise ValueError("共享读的 lane 数据错误")
         check_fields(perf, lds_txn=800, lds_replay=2400 if stride == 4 else 0)
     elif name in STS_STRIDES:
         stride = STS_STRIDES[name]
-        expected = [0] * 64
-        for tid in range(16):
+        expected = [0] * (threads*4)
+        for tid in range(threads):
             expected[tid*stride] = tid + 1
         if state["mem"] != [{"space": "smem", "addr": 0, "words": expected}]:
             raise ValueError("共享写的数据或地址错误")
@@ -102,23 +138,22 @@ def check_work(name, state):
     elif name == "mixed":
         check_fields(perf, lds_txn=400, axi_rd_txn=400, axi_wr_txn=0)
         checksums = reg(7)
-        if len(checksums) != 16:
-            raise ValueError("混合访存需要 16 个线程的校验和")
+        if len(checksums) != threads:
+            raise ValueError(f"混合访存需要 {threads} 个线程的校验和")
         for tid, checksum in enumerate(checksums):
             scale, bias = (3, 1) if tid // 4 % 2 == 0 else (7, 2)
-            first = (tid // 8)*4096 + tid % 4
-            expected = sum(scale*(first + 16*k) + bias for k in range(200))
+            first = (tid // 8 % 2)*4096 + tid % 4 + (tid // 16)*16
+            expected = sum(scale*(first + threads*k) + bias for k in range(3200 // threads))
             if checksum != expected:
                 raise ValueError(f"线程 {tid} 的混合访存校验和错误")
     else:
         raise ValueError(f"没有 {name} 的独立参考")
-    return 200*16, "word"
+    return 3200, "word"
 
 
 def register_count(case):
     """显式引用的不同非零 GPR 数。排除注释和 r0，不估计峰值活跃区间。"""
-    path = re.search(r'^program\s*=\s*"([^"]+)"', case.read_text(), re.M)[1]
-    code = re.sub(r";.*", "", (case.parent / path).read_text())
+    code = re.sub(r";.*", "", program_path(case).read_text())
     return len(set(re.findall(r"\br([1-9]\d*)\b", code, re.I)))
 
 
@@ -139,8 +174,10 @@ def measure(args, cases, matrices, delay, randomize=False):
     for name, case in cases.items():
         directory = out / name
         state = json.loads((directory / "state.json").read_text())
-        if state["status"] != 0 or (state["warpsz"], state["nwarp"]) != (4, 4):
-            raise ValueError(f"{directory} 要求 4×4 正常结束")
+        if (state["status"], state["warpsz"], state["nwarp"]) != (0, 4, args.warps):
+            raise ValueError(f"{directory} 要求 4×{args.warps} 正常结束")
+        if len(state["warps"]) * 4 != args.threads:
+            raise ValueError(f"{directory} 未读回 {args.threads} 个线程")
         p = state["perf"]
         try:
             # tb_axi_mem 每笔写先接 AW 下一拍才接 W，R/B 按给定延迟返回。
@@ -151,7 +188,7 @@ def measure(args, cases, matrices, delay, randomize=False):
                 check_fields(p, axi_rd_txn=768, axi_wr_txn=256)
                 work, unit = 64**3, "MAC"
             else:
-                work, unit = check_work(name, state)
+                work, unit = check_work(name, state, args.threads)
         except ValueError as error:
             raise ValueError(f"{directory} {error}") from error
         rows.append(dict(
@@ -165,14 +202,15 @@ def measure(args, cases, matrices, delay, randomize=False):
     return rows
 
 
-def report(out, rows, matrices):
+def report(args, rows, matrices):
+    out = args.out
     with (out / "report.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
         writer.writeheader()
         writer.writerows(rows)
 
     lines = [
-        "# Skein 4×4 · full · 16 线程",
+        f"# Skein 4×{args.warps} · full · {args.threads} 线程",
         "",
         "五版矩阵乘均另用固定随机输入检查过 4096 项。下表用常规输入，AXI 额外等待 20 拍。",
         "GPR 按不同非零寄存器计，程序长度按汇编后的 32 位字计。共享访问按 warp 请求计。",
@@ -208,21 +246,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rtl-tb", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--warps", type=int, choices=(4, 8), default=4, help="硬件 warp 容量")
+    parser.add_argument("--threads", type=int, choices=(16, 32), help="活跃线程数，默认用满容量")
     args = parser.parse_args()
+    args.threads = args.threads or 4 * args.warps
+    if args.threads > 4 * args.warps:
+        parser.error("线程数超过硬件容量")
     args.out.mkdir(parents=True, exist_ok=True)
     for name in ("report.md", "report.csv"):
         (args.out / name).unlink(missing_ok=True)
     directory = args.out / "programs"
-    matrices = variants.write_cases(directory)
-    cases = {"vecadd_stream": HERE / "vecadd_stream/vecadd_stream.toml",
-             **matrices, **micro_cases(directory)}
-    random_cases = variants.write_cases(directory / "random", randomize=True)
+    matrices = variants.write_cases(directory, threads=args.threads)
+    kernels = kernel_cases(directory, args.threads)
+    cases = {"vecadd_stream": kernels["vecadd_stream"], **matrices,
+             **micro_cases(directory, args.threads), "mixed": kernels["mixed"]}
+    random_cases = variants.write_cases(directory / "random", randomize=True, threads=args.threads)
     measure(args, random_cases, matrices, 20, randomize=True)
     rows = []
     for delay in DELAYS:
         rows.extend(measure(args, cases, matrices, delay))
     rows.sort(key=lambda r: list(cases).index(r["program"]))
-    report(args.out, rows, matrices)
+    report(args, rows, matrices)
 
 
 if __name__ == "__main__":

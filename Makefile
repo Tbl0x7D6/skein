@@ -29,7 +29,8 @@ CASES    ?= cases
 CASE     ?=
 WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
-.PHONY: help asm sim test lint rtl-lint rtl-sim regfile protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare bench bench-prepare fetch regress clean
+.PHONY: help asm sim test lint rtl-lint rtl-sim regfile protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare regress clean
+.PHONY: bench bench-prepare bench-4x8 bench-4x8-prepare fetch
 
 help:
 	@echo "make asm [SRC=...]   汇编 kernel 到 $(BUILD)/<kernel>.bin"
@@ -47,9 +48,10 @@ help:
 	@echo "make impl            U250 SK_afu 独立布局布线，IMPL_SHAPES=\"$(IMPL_SHAPES)\" IMPL_PERIOD=$(IMPL_PERIOD) ns"
 	@echo "make m5              跑 M5 对照（base/coal/full 三种配置），报告在 $(BUILD)/m5/report.txt"
 	@echo "make bench           4×4 固定工作量、AXI 0/20/80 拍和随机矩阵，报告在 $(BUILD)/bench/"
+	@echo "make bench-4x8       4×8 以 16、32 线程平分相同工作量，报告在 $(BUILD)/bench-4x8/"
 	@echo "make fetch           运行 bench，再逐拍检查 1–4 个 warp 的发射序列，记录在 $(BUILD)/fetch/"
 	@echo "make build-check     检查构建依赖、失败退出码和打包脚本，无需 Vivado"
-	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + protocol + shapes + fetch + build-check"
+	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + protocol + shapes + fetch + bench-4x8 + build-check"
 	@echo "make clean           清理构建产物"
 
 $(BUILD):
@@ -173,13 +175,23 @@ bench-prepare:
 bench: bench-prepare $(RTL_TB)
 	CARGO=$(CARGO) python3 cases/bench/run.py --rtl-tb $(RTL_TB) --out $(BUILD)/bench
 
+# 同一份 4×8 RTL，先保持 16 线程的程序不变，再用 32 线程分担同样的工作。
+bench-4x8-prepare:
+	@rm -f $(foreach t,16 32,$(BUILD)/bench-4x8/$(t)/report.md $(BUILD)/bench-4x8/$(t)/report.csv)
+
+bench-4x8: bench-4x8-prepare $(BUILD)/obj_4x8/tb_core
+	@for threads in 16 32; do \
+	    CARGO=$(CARGO) python3 cases/bench/run.py --rtl-tb $(BUILD)/obj_4x8/tb_core \
+	        --warps 8 --threads $$threads --out $(BUILD)/bench-4x8/$$threads || exit 1; \
+	done
+
 fetch: bench
 	python3 tb/test_fetch.py $(RTL_TB) $(BUILD)/bench/latency-20/alu/alu.bin $(BUILD)/fetch
 
 build-check:
 	bash tb/test_build.sh
 
-regress: lint test rtl-lint rtl-sim regfile protocol shapes fetch build-check
+regress: lint test rtl-lint rtl-sim regfile protocol shapes fetch bench-4x8 build-check
 
 clean:
 	rm -rf $(BUILD) obj_dir tools/target
