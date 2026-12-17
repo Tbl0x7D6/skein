@@ -849,9 +849,11 @@ python3 sw/tests/compare_board.py build "$out/clocks.csv" "$out"/r*/* --clock-pa
 
 **先在开发机验算。** 运行 `make grid-check build-check`。无需板卡，也无需 XRT。
 [分块测试](../tb/test_grid.cpp)在四种块长下逐一枚举 1 到 163,840 字的向量，核对所有整块
-切点中较忙 CU 的字数是否最小。[用例生成器](../cases/bench/grid/run.py)把每份非空分工
+切点中较忙 CU 的字数是否最小。还会对齐到 16 字，逐一检查 5,120 种合法块长下的容量上限。
+[用例生成器](../cases/bench/grid/run.py)把每份非空分工
 单独交给黄金模型和一个 8×4 RTL 实例，另外逐字核对数学结果。CU1 用
 `0x50fffff000` 作模拟基址，访问 A 的第一个字就会从地址低 32 位向高位进位。
+向量加覆盖末轮剩余 0 到 63 个字，以及 16、48、80 字三种整块也要走谓词的情形。
 双核竞争同一个互连的影响留给实板测量。
 
 - `build/grid/{bid,vec,batch,rows}.bin` 是上板程序。`report.json` 记录程序摘要、满块和各种

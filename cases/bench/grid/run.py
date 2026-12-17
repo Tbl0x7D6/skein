@@ -13,7 +13,7 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "sw/tests"))
 sys.path.insert(0, str(HERE.parent / "sgemm64"))
 from board_bench import FIXED, digest, require
-from grid_spec import STRIDE, VECTORS, cases, check_work, kernel, partition
+from grid_spec import PARTIAL, STRIDE, VECTORS, cases, check_work, kernel, partition
 from variants import SENTINEL, SEEDS, grid_program
 
 A, B, C = 0x1000, 0x56000, 0xb0000
@@ -95,6 +95,7 @@ def run(build):
     for name, lengths in tails.items():
         jobs.extend((name, n) for n in (STRIDE[name], *sorted(lengths)))
     jobs += [("vec1024", 4097), ("vec2048", 4097), ("vec256", 4097)]
+    jobs += [(f"vec{step}", 4*step+7) for step in PARTIAL]
     tests = {}
     # 每次只仿真一个硬件 CU。双 CU 同时争用互连留到真机验证。
     for program, n in jobs + [("bid", 255), ("batch", 3), ("vec4096", 8205)]:

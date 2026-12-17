@@ -5,14 +5,16 @@ from board_bench import FIXED, check_counters, require
 
 # 所有块长共用 vec.bin，只改 ARG2。2048 字附近加密采样，观察脏行替换开始出现的位置。
 GRAINS = (64, 128, 256, 512, 1024, 1536, 1792, 2048, 2304, 2560, 3072, 3584, 4096, 6144, 8192, 16384, 32768, 65536)
-VECTORS = {f"vec{step}": step for step in GRAINS}
+# 一轮四个 warp 处理 64 字。整块也可能不足一轮，或包含一轮加一条缓存行。
+PARTIAL = (16, 48, 80)
+VECTORS = {f"vec{step}": step for step in (*GRAINS, *PARTIAL)}
 STRIDE = dict(bid=32, batch=4096, rows=2048, **VECTORS)
-TAILS = (1, 7, 8, 9, 13, 15, 16, 17, 31, 32, 33, 63, 64, 65, 4095)
+TAILS = (*range(1, 66), 4095)
 # rows 和 batch 1 的数学结果相同，但 rows 的两个 block 各读一次完整 B。
 BENCH = [("batch", 1), ("rows", 1), ("batch", 2), ("batch", 15), ("batch", 16),
          ("vec4096", 8192), ("vec4096", 8193), ("vec4096", 65549)]
 BENCH += [(p, n) for p in ("vec256", "vec1024", "vec2048", "vec4096") for n in (4096, 4097)]
-BENCH += [(p, 65536) for p in VECTORS]
+BENCH += [(f"vec{step}", 65536) for step in GRAINS]
 
 
 def kernel(program):
@@ -30,6 +32,9 @@ def cases(count, guard):
             step = STRIDE[program]
             for n in (step-1, step, step+1, 4097, count*81920):
                 yield program, n, mode
+        for step in PARTIAL:
+            yield f"vec{step}", 4*step+7, mode
+            yield f"vec{step}", count*(81920//step)*step, mode
         if count == 2:
             for mode in ("one", "two", "serial"):
                 for program, size in (("bid", 5), ("vec4096", 8205), ("batch", 3), ("rows", 1)):

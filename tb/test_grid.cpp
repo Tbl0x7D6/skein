@@ -39,8 +39,15 @@ int main() {
     for (uint32_t step : {4096, 2048, 1024, 256}) vector_splits(step);
     for (uint32_t step : {0u, 15u, 17u, 81936u, UINT32_MAX})
         reject([&] { partition(Work::vec, 4096, 2, Mode::parallel, step); });
-    // 即使总量没超过两个 BO，如果每块太大导致某一份超过窗口也要拒绝。
-    reject([] { partition(Work::vec, 163840, 2, Mode::parallel, 65536); });
+    // 第一份必须在整块边界结束，只有第二份可以用不足一块的空间。
+    // 例如块长为 65536 字时，两份 BO 合计最多能容纳 65536 + 81920 字。
+    for (uint32_t step = LINE/4; step <= MAX_WORDS; step += LINE/4) {
+        const auto cut = MAX_WORDS/step*step;
+        const auto limit = cut+MAX_WORDS;
+        auto plans = partition(Work::vec, limit, 2, Mode::parallel, step);
+        assert(plans[0].words == cut && plans[1].offset == cut && plans[1].words == MAX_WORDS);
+        reject([&] { partition(Work::vec, limit+1, 2, Mode::parallel, step); });
+    }
     for (auto mode : {Mode::one, Mode::two, Mode::parallel, Mode::serial}) {
         const bool split = mode == Mode::parallel || mode == Mode::serial;
         auto half = partition(Work::rows, 1, 2, mode);
@@ -81,5 +88,5 @@ int main() {
     reject([&] { check_bo(2, 2, base+skein::BO_BYTES-64, {base}); });
     reject([&] { check_bo(2, 2, end-skein::BO_BYTES+64, {}); });
     reject([&] { check_bo(2, 2, UINT64_MAX-63, {}); });
-    std::puts("grid host PASS  4 × 163840 个向量长度、空闲 CU、行切分、块号和 BO 边界");
+    std::puts("grid host PASS  4 × 163840 个向量长度、5120 种块长的容量、空闲 CU、行切分和块号");
 }
