@@ -175,8 +175,10 @@ def run(args):
     for binary, case in cases:
         name = f"{case['threads']}-{case['program']}"
         csv_path = out / f"{name}.csv"
+        extra = ["--random-first"] if args.warmup and case["workload"] == "sgemm64" else []
         invoke(name, host + ["--image", binary, "--bdim", str(case["threads"]), "--workload", case["workload"],
-                             "--stats", "--warmup", str(args.warmup), "--repeat", str(args.repeat), "--csv", csv_path])
+                             "--stats", "--warmup", str(args.warmup), "--repeat", str(args.repeat),
+                             "--csv", csv_path] + extra)
         try:
             row = summarize(read_samples(csv_path, info, case, args.repeat), info, case)
         except ValueError as error:

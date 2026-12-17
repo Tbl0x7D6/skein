@@ -18,6 +18,7 @@
 //!   ./skein_run --xclbin skein.xclbin --image build/vecadd.bin --workload vecadd
 //!   ./skein_run --xclbin skein.xclbin --smoke      # 只做寄存器读写 + 形状检查
 //!   追加 --warmup 3 --repeat 31 --csv samples.csv，预热和正式样本都逐项校验。
+//!   矩阵乘可加 --random-first，第一次预热用与 RTL 对拍相同的随机矩阵。
 
 #include <xrt/xrt_bo.h>
 #include <xrt/xrt_device.h>
@@ -81,6 +82,7 @@ struct Args {
     uint32_t grid = 1;
     uint32_t warmup = 0;
     uint32_t repeat = 1;
+    bool random_first = false;
     bool smoke = false;
     bool stats = false;
 };
@@ -110,6 +112,8 @@ Args parse_args(int argc, char** argv) {
             auto& n = arg == "--repeat" ? args.repeat : args.warmup;
             if (!skein::parse_dim(next().c_str(), n) || !args.repeat)
                 die("--repeat 范围为 1 到 65535，--warmup 范围为 0 到 65535");
+        } else if (arg == "--random-first") {
+            args.random_first = true;
         } else if (arg == "--bdim" || arg == "--grid") {
             auto& dim = arg == "--bdim" ? args.block_dim : args.grid;
             if (!skein::parse_dim(next().c_str(), dim) || dim == 0)
@@ -128,6 +132,8 @@ Args parse_args(int argc, char** argv) {
     if (!args.smoke && args.image.empty()) die("要给 --image（IMEM 镜像 .bin）");
     if (!args.smoke && args.workload != "vecadd" && args.workload != "vecadd_pad" && args.workload != "sgemm64")
         die("不认识的 workload：" + args.workload);
+    if (args.random_first && (!args.warmup || args.workload != "sgemm64"))
+        die("--random-first 需要 --workload sgemm64 和至少一次预热");
     if (args.grid != 1) die("内置负载没有按 BID 分工，只支持 --grid 1");
     return args;
 }
@@ -254,14 +260,24 @@ uint32_t vecadd_b(uint32_t i) { return (uint32_t)((int32_t)(i * 7u) + 2); }
 uint32_t matmul_a(uint32_t i) { return (uint32_t)((int32_t)(i % 7) - 3); }
 uint32_t matmul_b(uint32_t i) { return (uint32_t)((int32_t)(i % 5) - 2); }
 
-std::vector<uint32_t> prepare(Runner& runner, const Layout& data, bool matrix) {
-    auto a = runner.at(PTR_A);
-    auto b = runner.at(data.b);
+uint32_t random_word(uint32_t& seed) {
+    seed = 1664525u * seed + 1013904223u;
+    return (seed >> 24) - 128u;
+}
+
+std::vector<uint32_t> prepare(uint32_t* a, uint32_t* b, const Layout& data, bool matrix, bool randomize) {
+    // 和 cases/bench/sgemm64/variants.py 的 SEEDS、random_input 一致。
+    uint32_t seed_a = 1729, seed_b = 13007;
     std::vector<uint32_t> expected(data.words);
     for (uint32_t i = 0; i < data.words; i++) {
-        a[i] = matrix ? matmul_a(i) : vecadd_a(i);
-        b[i] = matrix ? matmul_b(i) : vecadd_b(i);
-        if (!matrix) expected[i] = a[i] + b[i];
+        if (!matrix) {
+            a[i] = vecadd_a(i);
+            b[i] = vecadd_b(i);
+            expected[i] = a[i] + b[i];
+        } else {
+            a[i] = randomize ? random_word(seed_a) : matmul_a(i);
+            b[i] = randomize ? random_word(seed_b) : matmul_b(i);
+        }
     }
     if (matrix) {
         // 与汇编的分块、转置和累加顺序无关，按行列逐个算点积。uint32_t 自然模 2^32。
@@ -282,8 +298,10 @@ auto ns(Clock::time_point a, Clock::time_point b) {
 
 void measure(Runner& runner, const Args& args) {
     const Layout data = layout(args);
-    const auto expected = prepare(runner, data, args.workload == "sgemm64");
+    auto a = runner.at(PTR_A);
+    auto b = runner.at(data.b);
     auto c = runner.at(data.c);
+    auto expected = prepare(a, b, data, args.workload == "sgemm64", args.random_first);
     std::ofstream csv;
     if (!args.csv.empty()) {
         csv.exceptions(std::ios::failbit | std::ios::badbit);
@@ -295,6 +313,10 @@ void measure(Runner& runner, const Args& args) {
     }
 
     for (uint32_t i = 0; i < args.warmup + args.repeat; i++) {
+        if (args.random_first && i == 1) {
+            std::printf("首次预热随机矩阵 PASS，切回标准输入\n");
+            expected = prepare(a, b, data, true, false);
+        }
         // 每轮都将 C 哨兵发回设备，防止漏写时读回上一轮的正确值。
         std::fill_n(c, data.words, SENTINEL);
         const auto start = Clock::now();
