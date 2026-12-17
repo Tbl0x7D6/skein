@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import median
 import sys
 
-from board_bench import digest, platform, require, traffic, write_csv
+from board_bench import digest, group_bank, platform, require, traffic, write_csv
 from grid_bench import PHASES, read_samples, topology, totals, units, validate_link
 from grid_spec import VECTORS, cases, total
 
@@ -44,7 +44,7 @@ def verify(path, record, model):
 def per_cu(key, samples, i):
     rows = [g[i] for g in samples]
     first = rows[0]
-    r = dict(**key, cu=i+1, bank=first["group"], base=hex(first["bo_address"]),
+    r = dict(**key, cu=i+1, bank=group_bank(first["group"]), group=hex(first["group"]), base=hex(first["bo_address"]),
              distinct_bases=len({s["bo_address"] for s in rows}))
     for name in ("first", "grid", "offset", "words", "b_words", "h2d_bytes", "d2h_bytes"):
         r[name] = first[name]
@@ -90,7 +90,7 @@ def summarize(info, job, samples):
     for bank in (1, 2):
         # 在同一个公共时间窗内统计各端口实际握手的 64 B 行，不把两个端口的瞬时速率直接相加。
         for op in ("rd", "wr"):
-            row[f"d{bank}_{op}_bytes"] = 64 * sum(r[f"axi_{op}_txn"] for r in first if r["group"] == bank)
+            row[f"d{bank}_{op}_bytes"] = 64 * sum(r[f"axi_{op}_txn"] for r in first if group_bank(r["group"]) == bank)
         wire = row[f"d{bank}_rd_bytes"] + row[f"d{bank}_wr_bytes"]
         row[f"d{bank}_GB_s"] = round(wire/row["run_ns"], 6)
     row["ops"] = n if p in VECTORS else n*2*64**3
@@ -155,7 +155,8 @@ def compare(grid, paths, out):
             if guard:
                 p, n, mode = job
                 for r in series[0]:
-                    guards.append(dict(**header, program=p, size=n, mode=mode, cu=r["cu"], bank=r["group"],
+                    guards.append(dict(**header, program=p, size=n, mode=mode, cu=r["cu"],
+                                       bank=group_bank(r["group"]), group=hex(r["group"]),
                                        base=hex(r["bo_address"]), first=r["first"], grid=r["grid"],
                                        offset=r["offset"], words=r["words"], cycles=r["cycles"]))
             else:

@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import median
 import sys
 
-from board_bench import digest, examine, invoke, require, traffic, write_csv
+from board_bench import digest, examine, group_bank, invoke, require, traffic, write_csv
 from grid_spec import STRIDE, VECTORS, cases, check_work, kernel, line_bytes, partition, total
 
 
@@ -60,7 +60,7 @@ def check_sample(raw, info, job, model, guard, sample, warmup):
         require((r["size"], r["guard"], r["sample"], r["cu"]) == (n, guard, sample, i)
                 and all(r[k] == v for k, v in plan.items()), "样本顺序、BID 或分块区间不符")
         base = r["bo_address"]
-        require(r["group"] == unit["bank"] and base%64 == 0
+        require(group_bank(r["group"]) == unit["bank"] and base%64 == 0
                 and unit["base"] <= base <= unit["base"] + unit["size"] - BO_BYTES
                 and all(abs(base-p["bo_address"]) >= BO_BYTES for p in rows), "BO 基址、通道或隔离不符")
         a = 0 if program == "bid" else line_bytes(r["words"])
@@ -96,8 +96,8 @@ def read_samples(path, info, job, model, guard, repeat, warmup):
     require(len(raw) == repeat*count > 0, f"{path} 样本数不符")
     samples = [check_sample(raw[i*count:(i+1)*count], info, job, model, guard, i, warmup)
                for i in range(repeat)]
-    require(all(r["bo_address"] == samples[0][i]["bo_address"] for group in samples for i, r in enumerate(group)),
-            "同一进程的 BO 基址变动")
+    require(all(r[k] == samples[0][i][k] for group in samples for i, r in enumerate(group)
+                for k in ("bo_address", "group")), "同一进程的 BO 基址或 memory group 变动")
     return samples
 
 

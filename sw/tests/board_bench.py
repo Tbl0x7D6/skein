@@ -31,6 +31,12 @@ def digest(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
+def group_bank(group):
+    """U250 的 XRT 2.21 为 memory group 同时编码 slot 和 bank。保留原值用于分配。"""
+    require(0 <= group < 1 << 24, "XRT memory group 超出 24 位")
+    return group & 0xffff
+
+
 def add_suite(parser):
     extra = parser.add_mutually_exclusive_group()
     parser.set_defaults(suite="main")
@@ -95,7 +101,7 @@ def check(row, info, case, sample):
     r = {k: int(v) for k, v in row.items() if k != "uuid"}
     require(r["sample"] == sample and r["threads"] == case["threads"]
             and f"{r['lanes']}x{r['warps']}" == info["shape"], "样本序号、线程数或 SHAPE 不符")
-    require(r["group"] == info["bank"] and info["base"] <= r["bo_address"]
+    require(group_bank(r["group"]) == info["bank"] and info["base"] <= r["bo_address"]
             and r["bo_address"] + (1 << 20) <= info["base"] + info["size"], "BO 分配到了错误的 bank")
     matrix = case["workload"] == "sgemm64"
     words = 4096 if matrix else 1024

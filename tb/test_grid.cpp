@@ -81,7 +81,14 @@ int main() {
     constexpr uint64_t base = 0x6000000000, end = 0x6400000000;
     check_bo(2, 2, base, {0x5000000000});
     check_bo(2, 2, base+skein::BO_BYTES, {base});
+    check_bo(2, 0x10002, base+skein::BO_BYTES, {base});
+    check_bo(1, 0x10001, 0x5000000000, {base});
     check_bo(2, 2, end-skein::BO_BYTES, {});
+    reject([&] { check_bo(2, 0x10001, base, {}); });
+    reject([&] { check_bo(2, 0x10102, base, {}); });
+    reject([&] { check_bo(2, 0x1000002, base, {}); });
+    reject([&] { check_bo(2, -65534, base, {}); });
+    reject([&] { check_bo(2, 0x10002, base, {base}); });
     reject([&] { check_bo(2, 1, base, {}); });
     reject([&] { check_bo(1, 1, base, {}); });
     reject([&] { check_bo(2, 2, base+4, {}); });

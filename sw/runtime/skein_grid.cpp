@@ -213,11 +213,11 @@ int main(int argc, char** argv) try {
     for (unsigned i = 0; i < plans.size(); ++i) {
         auto& cu = slots.emplace_back(board, i+1, plans[i], work == Work::vec ? args.block_words : i+1).cu;
         if (cu.lanes() != 8 || cu.warps() != 4 || !(cu.read(REG_CTRL) & 4)) die("CU 仍忙或 SHAPE 不是 8×4");
+        std::printf("CU%u group=0x%x bank=%u BO=0x%llx first=%u grid=%u\n", i+1, cu.group(), group_bank(cu.group()),
+                    (unsigned long long)cu.base(), plans[i].first, plans[i].blocks);
         check_bo(args.banks[i]-'0', cu.group(), cu.base(), addresses);
         addresses.push_back(cu.base());
         cu.write(REG_ARG2, i+1);
-        std::printf("CU%u group=%d BO=0x%llx first=%u grid=%u\n", i+1, cu.group(),
-                    (unsigned long long)cu.base(), plans[i].first, plans[i].blocks);
     }
     for (auto& slot : slots)
         if (slot.cu.read(REG_ARG2) != slot.number) die("CU 寄存器访问未隔离");

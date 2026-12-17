@@ -71,10 +71,18 @@ inline std::vector<Slice> partition(Work work, uint32_t n, unsigned cus, Mode mo
     return plans;
 }
 
+// XRT 2.21 的 xcl_bo_flags 把 bank 放在 [15:0]，slot 放在 [23:16]。
+// 仅核对 DDR 时提取 bank。向 xrt::bo 传的仍是完整 group_id(8)。
+inline unsigned group_bank(int group) {
+    if (static_cast<uint32_t>(group) > 0xffffffu)
+        throw std::invalid_argument("XRT memory group 超出 24 位");
+    return static_cast<uint16_t>(group);
+}
+
 // U250 202210_1 的有效 DDR[1]/[2] 范围。上板脚本另从 xclbin 和 xrt-smi 核对。
 inline void check_bo(unsigned bank, int group, uint64_t base, const std::vector<uint64_t>& previous) {
     const uint64_t begin = (4ull+bank) << 36;
-    if ((bank != 1 && bank != 2) || group != static_cast<int>(bank) || base % LINE ||
+    if ((bank != 1 && bank != 2) || group_bank(group) != bank || base % LINE ||
         base < begin || base > begin + (16ull<<30) - BO_BYTES)
         throw std::invalid_argument("CU 的 group 或 BO 地址与 DDR 映射不符");
     for (auto other : previous)

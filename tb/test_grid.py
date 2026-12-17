@@ -54,7 +54,7 @@ def test(build):
             size = (plan["words"]+15)//16*64
             perf.update(plan, program=kernel(job[0]), block_words=STRIDE[job[0]], mode=job[2],
                         uuid=info["uuid"], size=job[1], sample=0, guard=0,
-                        cu=i, group=2, bo_address=unit["base"] if i == 1 else second_base,
+                        cu=i, group=2 if i == 1 else 0x10002, bo_address=unit["base"] if i == 1 else second_base,
                         h2d_bytes=3*size, d2h_bytes=size, h2d_ns=17, config_ns=19, run_ns=1000000,
                         status_ns=21, d2h_ns=23, e2e_ns=1000080, start_ns=i*50 if size else 0,
                         done_ns=i*300000 if size else 0)
@@ -72,7 +72,8 @@ def test(build):
     reject(lambda: check(raw[:1]))
     reject(lambda: check(raw[::-1]))
     for key, bad in (("cu", 1), ("sample", 1), ("uuid", "unknown"), ("program", "batch"), ("block_words", 1024),
-                     ("group", 1), ("bo_address", 0x60000fffc0), ("bo_address", 0x6000100004),
+                     ("group", 1), ("group", 0x10001), ("group", 0x10102), ("group", 0x1000002),
+                     ("group", -65534), ("bo_address", 0x60000fffc0), ("bo_address", 0x6000100004),
                      ("bo_address", 0x63fff00040), ("grid", 0), ("first", 2), ("offset", 4097),
                      ("words", 4096), ("d2h_bytes", 4096*4), ("h2d_bytes", 0), ("retired", 1),
                      ("active_lanes", 1), ("axi_wr_txn", 1), ("cycles", 1), ("start_ns", 300001),
@@ -91,7 +92,7 @@ def test(build):
     for key in ("cycles", "axi_rd_sum", "replay", "flush_cycles"):
         reject(lambda: check([rows[0], dict(rows[1], **{key: 1})], single))
     split = deepcopy(raw)
-    split[1].update(group=1, bo_address=0x5000000000)
+    split[1].update(group=0x10001, bo_address=0x5000000000)
     reject(lambda: check(split))
     info["cus"][1] = dict(other, bank=1, base=0x5000000000)
     validate_link(info)
@@ -103,6 +104,8 @@ def test(build):
     # 两个核的计数共用一次启动区间。DDR[1] 只接第二个核（满块 + 13 个字）。
     info["area"] = dict(cu=dict(lut=40000), region=dict(lut=80000))
     stats, cores = summarize(info, job, [split])
+    if (cores[1]["group"], cores[1]["bank"]) != ("0x10001", 1):
+        raise ValueError("CU2 的 XRT group 和物理通道混淆")
     if (stats["d2_rd_bytes"], stats["d1_wr_bytes"], stats["e2e_ns"]) != (3*16384, 16384+64, 1000080):
         raise ValueError("通道流量或端到端时间重复累计")
     if stats["overlap_min_ns"] != 0 or cores[1]["words"] != 4109:
