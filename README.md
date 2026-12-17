@@ -23,9 +23,10 @@ R6 [允许不同 warp 的 L1 缺失重叠](docs/plan.md#r6-验收记录)，默�
 
 [R7](docs/plan.md#r73-上板与单核取舍)在 U250 上实测了三个形状、两个 DDR 通道。
 同为 150 MHz、SLR2、DDR[2]，8×4 用满 32 线程做 64×64 分块整数矩阵乘。
-[每个 warp 独占输入、输出缓存行](docs/plan.md#矩阵乘的缓存行分工)后，
-核内 567.97 µs，含 PCIe 传输的热启动 610.72 µs。核内吞吐为默认 4×4 的 1.76 倍，
-按 CU 的 LUT 数折算为 0.98 倍。每个 warp 独占一行的向量加由 4×8 领先。
+[每个 warp 独占输入、输出缓存行](docs/plan.md#矩阵乘的缓存行分工)，再
+[提前读共享内存](docs/plan.md#提前读共享内存和多驻留-warp)，核内 512.98 µs，
+含 PCIe 传输的热启动 555.19 µs。核内吞吐为默认 4×4 的 1.74 倍，按 CU 的 LUT 数
+折算为 0.96 倍。每个 warp 独占一行的向量加由 4×8 领先。
 三种形状共用一套 RTL，打包时选择 lane × warp。
 
 ## 快速上手
@@ -56,7 +57,7 @@ make fetch                                                       # 包含 bench�
 make bench-4x8                                                   # 4×8，比较 16 和 32 线程平分同样的工作
 make bench-8x4                                                   # 8×4，同样跑 16 和 32 线程
 make -j3 bench-shapes                                            # 三种形状共 240 组计时、25 组随机输入
-make -j3 bench-layout                                            # 分开测量改变 A、B 读入和 C 写出地址分工的收益
+make -j3 bench-layout                                            # 分开测量 A、B 读入、C 写出分工和共享读调度的收益
 make -j3 board-check                                             # 包含 bench-shapes 和 bench-layout，无需 XRT 和板卡
 python3 sw/tests/replay_board.py build docs/r7/board.csv build/replay-r7  # 用 R7 板测重放 RTL，需先做 board-check
 make -j4 regress                                                # Rust、RTL lint、对拍、协议、形状、取指、访存、基准和构建检查
@@ -78,6 +79,7 @@ make -j3 board-check
 ./sw/runtime/build.sh
 python3 sw/tests/board_bench.py build/u250-r7/8x4-d2 build build/board-r7/8x4-d2
 python3 sw/tests/board_bench.py build/u250-r7/8x4-d2 build build/board-layout/8x4-d2 --layout
+python3 sw/tests/board_bench.py build/u250-r7/8x4-d2 build build/board-schedule/8x4-d2 --schedule
 ```
 
 第一次看流水线，运行 `make fetch` 后对照 `build/fetch/warp1.csv` 和

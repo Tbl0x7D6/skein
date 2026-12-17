@@ -647,7 +647,8 @@ python3 sw/tests/compare_board.py build build/board-r7/board.csv build/board-r7/
 从第一个 `bo.sync(TO_DEVICE)` 前到最后一个 `bo.sync(FROM_DEVICE)` 后。
 `launch_ns` 包含参数写入、启动、设备执行、轮询和状态读取，核内时间已在其中。
 每个样本都满足 `e2e_ns = h2d_ns + launch_ns + d2h_ns`。各列分别取中位数后，
-三项不必恰好相加。设备初始化和 IMEM 写入另记在日志，输入生成、CPU 校验和调试口
+三项不必恰好相加。重发总数与 `replay_dep`、`replay_slot`、`replay_fence` 的和也只在
+单个样本内保证相等。设备初始化和 IMEM 写入另记在日志，输入生成、CPU 校验和调试口
 读计数都在计时区间外。
 
 | 程序 | BO 内 A / B / C 字节偏移 | 每次上传 A、B、C | 每次下载 C |
@@ -747,3 +748,42 @@ done
 make -j3 board-check
 python3 sw/tests/replay_board.py build docs/r7/layout.csv build/replay-layout --layout
 ```
+
+### 2.11 跟踪一次共享读后的重发
+
+沿用 §2.10 的两端独占行。先运行 `make -j3 board-check`，再重放[调度实验](r7/schedule.csv)。
+两份程序都完成相同的 64×64 整数矩阵乘。选 8×4、32 线程、DDR[2] 的标定延迟，
+额外记录发射的 PC。替换成其他硬件形状时要同步修改参数、程序和测试台。
+
+```bash
+python3 sw/tests/replay_board.py build docs/r7/schedule.csv build/replay-schedule --schedule
+base=build/replay-schedule/d2-8x4-32
+for name in layout_both layout_sched; do
+    image="$base/$name/$name"
+    build/obj_8x4/tb_core --bdim 32 --nwarp 4 --image "$image.bin" \
+        --set PTR_A=0x1000 --set PTR_B=0x6000 --set PTR_C=0x10000 \
+        --gmem-init 0x1000 "$image.gmem.0.bin" --gmem-init 0x6000 "$image.gmem.1.bin" \
+        --gmem-init 0x10000 "$image.gmem.2.bin" --mem-window gmem 0x10000 4096 \
+        --axi-rd-latency 37 --axi-wr-latency 26 --dump-issue "$base/$name-issue.csv" || exit 1
+    awk -F, '$2 == 0 && $3 >= 64 {print; if (++n == 13) exit}' "$base/$name-issue.csv"
+done
+```
+
+每行依次是拍号、warp、指令字地址。对照 `build/bench-layout/8x4/32/programs/` 下的
+汇编，从 `k_loop` 标签开始。以下是 W0 在第一轮的仿真记录。
+
+| 程序 | 读 A 的第一行 | 读 A 的第二行 | 第一次使用第一行的 FMA | 第一次使用第二行的 FMA |
+|---|---|---|---|---|
+| `layout_both` | PC 68，第 11,625 拍 | PC 73，第 11,649 拍 | PC 69，第 11,629、11,633 拍 | PC 74，第 11,653、11,657 拍 |
+| `layout_sched` | PC 64，第 11,609 拍 | PC 69，第 11,629 拍 | PC 70，第 11,633 拍 | PC 75，第 11,653 拍 |
+
+旧顺序里，PC 69 第一次发射后在译码发现 `r21` 未就绪，四拍后要再发一次。新顺序里，
+第 11,629 拍正好可以读下一行的 A 到 `r30`。此时第一行还保存在 `r21`，随后四条乘加
+都能继续读它。第一条有效乘加同在第 11,633 拍发射，第二行的第一条有效乘加已经提早
+四拍。旧程序有 256 个小块，每块 64 个 k，每个 k 读 4 个 A 值。满载 8×4 每次广播覆盖
+八个 lane，正好有 `256 × 64 × 4 / 8 = 8,192` 次这样的读后立即使用。实板依赖重发
+从 9,216 降至 1,024，也少了 8,192 次。
+
+复测时使用与 §2.10 相同的文件，给 `board_bench.py`、`compare_board.py` 加
+`--schedule`。本组只运行普通向量加、`layout_both`、`layout_sched`。单独建目录，
+避免把两批的 `layout_both` 当成同一批样本。
