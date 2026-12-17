@@ -1006,3 +1006,24 @@ BO 窗口、每个样本的分工与计数，以及包含预热的主机 DMA 字
   `run_ns`。它统计 CU 接口的有效载荷，含 C 的写分配，未测量 DDR 引脚利用率。
   `rd_cycles` 是平均读在途周期，`rd_mean` 只在至少有一笔读在途的拍上求平均并发数，
   `rd_all_cycles` 则把整个任务的空拍也算入分母。
+
+**把互连的代价带回 RTL。** 开发机上用 `make grid-check` 的产物和板测的
+`cores.csv` 运行[延迟重放](../sw/tests/replay_grid.py)。复测自己的镜像时，
+把输入 CSV 换成 `build/board-r8/report/cores.csv`。每次指定新的输出路径。
+
+```bash
+python3 sw/tests/replay_grid.py build docs/r8/cores.csv build/grid-replay.csv
+cmp build/grid-replay.csv docs/r8/replay.csv
+```
+
+每颗 CU 只用独自执行 65,536 字、块长 2048 的一行计数标定。32 个满块各有 384 次读、
+128 次写。用 RTL 额外等待 20 和 80 拍的两次结果，先确认平均读在途时长正好相差
+60 拍。以 20 拍为参考，把板测与 RTL 的平均读在途时长之差加回去，取整得到
+`rd_wait`。四笔读可以重叠，不能沿用 R7 一次只有一笔读时的换算。
+这一布局的写全在块末串行完成，每块冲刷周期减去零等待时的 898 拍，再除以 128
+并取整得到 `wr_wait`。两个数都是仿真从机的等效额外等待，包含互连效果。
+
+逐项比较 `rtl_block` 与独跑、分块串行、分块并行时每颗核的每块周期。三个
+`*_error_pct` 都以板测为分母，正值表示仿真更慢。检查预测误差时排除
+`calibration=1`。再固定程序和数据，分别只给读或写多加一拍，观察整块增加的
+`extra_rd` 与 `extra_wr`。这里重放的是单 CU，无法模拟两颗核之间的仲裁或主机传输。

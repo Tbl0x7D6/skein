@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sw/tests"))
 from grid_bench import check_sample, topology, validate_link
 from compare_grid import normalize, summarize
 from grid_spec import Job, STRIDE, VECTORS, cases, kernel
+from replay_grid import delays, simulate
 
 
 def reject(fn):
@@ -160,6 +161,14 @@ def test(build):
                dict(pair, mode="serial", cut=1, run_ns=500)])
     if biased["run_serial_over_parallel"] != 2:
         raise ValueError("没有按相同的切点比较串行和并行")
+    # 读写取不同的已知延迟，用单块结果合成 32 块，验证标定没有混用每块和整次启动的计数。
+    perf = simulate(build, model, 43, 30)["vec2048"]
+    probe = dict(grid=32, flush_cycles=32*perf["flush_cycles"], axi_rd_peak=perf["axi_rd_peak"],
+                 rd_cycles=perf["axi_rd_sum"]/perf["axi_rd_txn"])
+    if delays(root, probe) != (43, 30):
+        raise ValueError("多块标定没有还原 RTL 读写延迟")
+    reject(lambda: delays(root, dict(probe, grid=31)))
+    reject(lambda: delays(root, dict(probe, axi_rd_peak=1)))
     print("grid 样本检查通过，覆盖并发、串行、空闲、同通道、双通道和异常输入")
 
 
