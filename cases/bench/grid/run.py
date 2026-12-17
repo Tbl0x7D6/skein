@@ -88,7 +88,7 @@ def run(build):
     tails = {p: set() for p in VECTORS}
     for count in (1, 2):
         for guard in (True, False):
-            for name, n, _ in cases(count, guard):
+            for name, n, _, _ in cases(count, guard):
                 if name in VECTORS and n%STRIDE[name]:
                     tails[name].add(n%STRIDE[name])
     jobs = [("bid", 1), ("batch", 1), ("rows", 1)]

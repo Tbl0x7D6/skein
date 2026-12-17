@@ -48,6 +48,20 @@ int main() {
         assert(plans[0].words == cut && plans[1].offset == cut && plans[1].words == MAX_WORDS);
         reject([&] { partition(Work::vec, limit+1, 2, Mode::parallel, step); });
     }
+    for (auto mode : {Mode::serial, Mode::parallel}) {
+        for (uint32_t cut = 1; cut < 32; ++cut) {
+            auto p = partition(Work::vec, 65536, 2, mode, 2048, cut);
+            assert(p[0].blocks == cut && p[1].blocks == 32-cut && p[1].first == cut);
+            assert(p[1].offset == cut*2048 && p[0].words+p[1].words == 65536);
+        }
+        auto tail = partition(Work::vec, 8193, 2, mode, 4096, 2);
+        assert(tail[1].first == 2 && tail[1].offset == 8192 && tail[1].words == 1);
+        reject([&] { partition(Work::vec, 65536, 2, mode, 2048, 32); });
+        reject([&] { partition(Work::vec, 65536, 2, mode, 2048, UINT32_MAX); });
+        for (uint32_t cut : {19u, 21u})
+            reject([&] { partition(Work::batch, 40, 2, mode, 4096, cut); });
+    }
+    reject([] { partition(Work::vec, 65536, 2, Mode::one, 2048, 17); });
     for (auto mode : {Mode::one, Mode::two, Mode::parallel, Mode::serial}) {
         const bool split = mode == Mode::parallel || mode == Mode::serial;
         auto half = partition(Work::rows, 1, 2, mode);

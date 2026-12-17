@@ -31,7 +31,7 @@ struct Slice {
 };
 
 inline std::vector<Slice> partition(Work work, uint32_t n, unsigned cus, Mode mode,
-                                    uint32_t block_words = 4096) {
+                                    uint32_t block_words = 4096, uint32_t cu1_blocks = 0) {
     if ((cus != 1 && cus != 2) || (cus == 1 && mode != Mode::one))
         throw std::invalid_argument("CU 数与运行方式不符");
     const unsigned used = mode == Mode::one || mode == Mode::two ? 1 : 2;
@@ -49,7 +49,10 @@ inline std::vector<Slice> partition(Work work, uint32_t n, unsigned cus, Mode mo
     // 例如 8193 个字占三块。把只含一个字的尾块与一个满块放在一起，
     // 避免 CU1 算 8192 个字、CU2 只算 1 个字。单块任务仍交给 CU1。
     const bool short_tail = blocks > 1 && words % stride != 0;
-    const uint32_t split = blocks/used + (blocks%used && !short_tail);
+    // 默认按字数均摊。非零时移动整块切点，比较两条内存路径的服务时间。
+    if (cu1_blocks && (used != 2 || cu1_blocks >= blocks))
+        throw std::invalid_argument("指定块数时两个 CU 都必须有工作");
+    const uint32_t split = cu1_blocks ? cu1_blocks : blocks/used + (blocks%used && !short_tail);
     uint32_t first = 0;
     for (unsigned i = 0; i < used; ++i) {
         auto& p = plans[mode == Mode::two ? 1 : i];

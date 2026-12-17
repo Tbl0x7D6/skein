@@ -11,7 +11,7 @@ using namespace skein::grid;
 
 struct Args {
     std::string xclbin, banks, image, csv, program, mode;
-    uint32_t n = 0, warmup = 0, repeat = 1, block_words = 4096;
+    uint32_t n = 0, warmup = 0, repeat = 1, block_words = 4096, cu1_blocks = 0;
     bool smoke = false, guard = false;
 };
 
@@ -23,19 +23,25 @@ Args parse(int argc, char** argv) {
         if (key == "--guard") { a.guard = true; continue; }
         if (++i == argc) die(key + " 缺少参数");
         std::string value = argv[i];
+        auto number = [&]() {
+            uint32_t n = 0;
+            const char* end = value.data() + value.size();
+            auto result = std::from_chars(value.data(), end, n);
+            if (result.ec != std::errc() || result.ptr != end) die(key + " 必须是十进制非负整数");
+            return n;
+        };
         if (key == "--xclbin") a.xclbin = value;
         else if (key == "--banks") a.banks = value;
         else if (key == "--image") a.image = value;
         else if (key == "--csv") a.csv = value;
         else if (key == "--program") a.program = value;
         else if (key == "--mode") a.mode = value;
-        else if (key == "--size" || key == "--repeat" || key == "--warmup" || key == "--block-words") {
-            auto& dst = key == "--size" ? a.n : key == "--warmup" ? a.warmup :
-                        key == "--block-words" ? a.block_words : a.repeat;
-            const char* end = value.data() + value.size();
-            auto result = std::from_chars(value.data(), end, dst);
-            if (result.ec != std::errc() || result.ptr != end) die(key + " 必须是十进制非负整数");
-        } else die("未知参数 " + key);
+        else if (key == "--size") a.n = number();
+        else if (key == "--repeat") a.repeat = number();
+        else if (key == "--warmup") a.warmup = number();
+        else if (key == "--block-words") a.block_words = number();
+        else if (key == "--cu1-blocks") a.cu1_blocks = number();
+        else die("未知参数 " + key);
     }
     if (a.xclbin.empty() || a.banks.empty() || a.banks.size() > 2 || a.banks.find_first_not_of("12") != std::string::npos)
         die("需要 --xclbin 和 --banks，按 CU 编号给出 DDR 通道，如 2、22 或 21");
@@ -203,7 +209,8 @@ int main(int argc, char** argv) try {
         die("需要 --program bid/vec/batch/rows 和 --mode one/two/serial/parallel");
     const auto work = args.smoke ? Work::bid : jobs.at(args.program);
     const auto mode = args.smoke ? Mode::one : modes.at(args.mode);
-    const auto plans = partition(work, args.smoke ? 1 : args.n, args.banks.size(), mode, args.block_words);
+    const auto plans = partition(work, args.smoke ? 1 : args.n, args.banks.size(), mode,
+                                 args.block_words, args.cu1_blocks);
     std::vector<uint32_t> image;
     if (!args.smoke) image = load_words(args.image);
     Device board(args.xclbin);

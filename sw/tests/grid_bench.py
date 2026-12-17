@@ -8,7 +8,7 @@ from statistics import median
 import sys
 
 from board_bench import digest, examine, group_bank, invoke, require, traffic, write_csv
-from grid_spec import STRIDE, VECTORS, cases, check_work, kernel, line_bytes, partition, total
+from grid_spec import STRIDE, VECTORS, cases, check_work, kernel, line_bytes, total
 
 
 HOST = Path(__file__).resolve().parents[1] / "runtime/skein_grid"
@@ -48,11 +48,11 @@ def validate_link(info):
 
 
 def check_sample(raw, info, job, model, guard, sample, warmup):
-    program, n, mode = job
+    program, n, mode, _ = job
     count = len(units(info))
     require(len(raw) == count, "样本缺 CU")
     rows = []
-    for i, (row, unit, plan) in enumerate(zip(raw, units(info), partition(*job, count)), 1):
+    for i, (row, unit, plan) in enumerate(zip(raw, units(info), job.plans(count)), 1):
         require(row["uuid"].lower() == info["uuid"] and row["program"] == kernel(program)
                 and int(row["block_words"]) == VECTORS.get(program, 0) and row["mode"] == mode,
                 "镜像、程序或运行方式不符")
@@ -125,10 +125,12 @@ def run(args):
     rows = []
     jobs = list(cases(len(banks), args.guard))
     for job in reversed(jobs) if args.reverse else jobs:
-        program, n, mode = job
-        name = f"{program}-{n}-{mode}"
+        program, n, mode, cut = job
+        name = job.name
         path = out / f"{name}.csv"
         extra = ["--block-words", str(VECTORS[program])] if program in VECTORS else []
+        if cut:
+            extra += ["--cu1-blocks", str(cut)]
         invoke(out, name, host + ["--program", kernel(program), "--size", str(n), "--mode", mode,
                                   "--image", args.grid / f"{kernel(program)}.bin", "--csv", path,
                                   "--warmup", str(args.warmup), "--repeat", str(args.repeat)]
@@ -138,7 +140,7 @@ def run(args):
         except ValueError as error:
             raise ValueError(f"{path} {error}") from error
         stats = totals(samples)
-        rows.append(dict(program=program, size=n, mode=mode, **stats))
+        rows.append(dict(**job._asdict(), **stats))
         print(f"{name} PASS  启动到完成 {stats['run_ns']/1000:.3f} µs  端到端 {stats['e2e_ns']/1000:.3f} µs",
               flush=True)
     after = examine(out, "after", info)

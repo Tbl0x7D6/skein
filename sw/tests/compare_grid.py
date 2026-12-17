@@ -22,17 +22,16 @@ def verify(path, record, model):
     jobs = list(cases(len(units(info)), guard))
     if record["reverse"]:
         jobs.reverse()
-    files = {"before.json", "after.json", "summary.csv"} | {f"{p}-{n}-{m}.csv" for p, n, m in jobs}
+    files = {"before.json", "after.json", "summary.csv"} | {job.name+".csv" for job in jobs}
     require(set(record["samples"]) == files and all(digest(path / f) == record["samples"][f] for f in files),
             f"{path} 测试项或原始文件摘要不符")
     before, after = (platform(path / f"{when}.json", info) for when in ("before", "after"))
     groups = {}
     rows = []
     for job in jobs:
-        p, n, mode = job
-        samples = read_samples(path / f"{p}-{n}-{mode}.csv", info, job, model, guard, repeat, warmup)
+        samples = read_samples(path / (job.name+".csv"), info, job, model, guard, repeat, warmup)
         groups[job] = samples
-        rows.append(dict(program=p, size=n, mode=mode, **totals(samples)))
+        rows.append(dict(**job._asdict(), **totals(samples)))
     with (path / "summary.csv").open() as src:
         require(list(csv.DictReader(src)) == [{k: str(v) for k, v in r.items()} for r in rows],
                 f"{path} 原始记录和板测汇总不符")
@@ -62,9 +61,9 @@ def per_cu(key, samples, i):
 
 
 def summarize(info, job, samples):
-    p, n, mode = job
+    p, n, mode, _ = job
     freq = info["mhz"]
-    key = dict(design=topology(info), mhz=freq, program=p, size=n, mode=mode)
+    key = dict(design=topology(info), mhz=freq, **job._asdict())
     cores = [per_cu(key, samples, i) for i in range(len(units(info)))]
     first = samples[0]
     stats = totals(samples)
@@ -106,15 +105,15 @@ def summarize(info, job, samples):
 
 
 def normalize(rows):
-    groups = {(r["design"], r["mhz"], r["program"], r["size"], r["mode"]): r for r in rows}
+    groups = {(r["design"], r["mhz"], r["program"], r["size"], r["mode"], r["cut"]): r for r in rows}
     require(len(groups) == len(rows), "重复的板测分组")
-    for (label, freq, program, n, mode), row in groups.items():
+    for (label, freq, program, n, mode, cut), row in groups.items():
         # 并行时用 CU1 所在的单核基准，两个独立通道统一相对 DDR[2]。单独测 CU2 时按它的通道。
         ref = "d1" if label in ("d1", "d11") or (mode == "two" and label in ("d21", "local")) else "d2"
-        base = groups[ref, freq, program, n, "one"]
+        base = groups[ref, freq, program, n, "one", 0]
         require(base["ops"] == row["ops"] and base["words"] == row["words"], "工作量不同")
         row["baseline"] = ref
-        serial = groups.get((label, freq, program, n, "serial")) if mode == "parallel" else None
+        serial = groups.get((label, freq, program, n, "serial", cut)) if mode == "parallel" else None
         for timing in ("run", "e2e"):
             key = timing + "_ns"
             speedup = base[key] / row[key]
@@ -148,14 +147,13 @@ def compare(grid, paths, out):
         header = dict(design=label, mhz=freq, guard=int(guard), run=counts[tag])
         runs.append(dict(**header, reverse=int(record["reverse"]), repeat=record["repeat"], warmup=record["warmup"],
                          jobs=len(samples), launches=len(samples)*times,
-                         checked_words=sum(total(p, n) for p, n, _ in samples)*times,
+                         checked_words=sum(total(job.program, job.size) for job in samples)*times,
                          h2d_bytes=record["dma_bytes"][0], d2h_bytes=record["dma_bytes"][1],
                          host_sha256=record["host_sha256"], model_sha256=model_sha, run_sha256=identity[1]))
         for job, series in samples.items():
             if guard:
-                p, n, mode = job
                 for r in series[0]:
-                    guards.append(dict(**header, program=p, size=n, mode=mode, cu=r["cu"],
+                    guards.append(dict(**header, **job._asdict(), cu=r["cu"],
                                        bank=group_bank(r["group"]), group=hex(r["group"]),
                                        base=hex(r["bo_address"]), first=r["first"], grid=r["grid"],
                                        offset=r["offset"], words=r["words"], cycles=r["cycles"]))
@@ -172,7 +170,7 @@ def compare(grid, paths, out):
     rows, cores = [], []
     for (label, freq, job), series in sorted(groups.items()):
         row, units_data = summarize(links[label, freq], job, series)
-        rows.append(dict(**row, image_sha256=model[job[0]]["sha256"]))
+        rows.append(dict(**row, image_sha256=model[job.program]["sha256"]))
         cores.extend(units_data)
     normalize(rows)
     out.mkdir(parents=True)

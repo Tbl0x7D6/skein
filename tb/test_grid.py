@@ -8,7 +8,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sw/tests"))
 from grid_bench import check_sample, topology, validate_link
 from compare_grid import normalize, summarize
-from grid_spec import STRIDE, VECTORS, cases, kernel, partition
+from grid_spec import Job, STRIDE, VECTORS, cases, kernel
 
 
 def reject(fn):
@@ -36,24 +36,27 @@ def test(build):
         reject(lambda: validate_link(dict(info, cus=bad)))
     for count in (1, 2):
         for guard in (True, False):
-            for job in cases(count, guard):
-                for p in partition(*job, count):
-                    tail = p["words"]%STRIDE[job[0]]
-                    if job[0] in VECTORS and tail and str(tail) not in model[job[0]]["fixed"]:
+            jobs = list(cases(count, guard))
+            if len({j.name for j in jobs}) != len(jobs):
+                raise ValueError("不同分工写入同一个文件")
+            for job in jobs:
+                for p in job.plans(count):
+                    tail = p["words"]%STRIDE[job.program]
+                    if job.program in VECTORS and tail and str(tail) not in model[job.program]["fixed"]:
                         raise ValueError(f"向量尾块 {job} 缺少 RTL 对拍")
 
     def sample(job, second_base):
         rows = []
-        for i, plan in enumerate(partition(*job, 2), 1):
-            name = f"{job[0]}-{job[1]}-{i}-{plan['first']}-{plan['grid']}"
+        for i, plan in enumerate(job.plans(2), 1):
+            name = f"{job.program}-{job.size}-{i}-{plan['first']}-{plan['grid']}"
             if plan["grid"]:
                 perf = json.loads((root / "latency-20" / name / "state.json").read_text())["perf"]
                 perf = {k: v for k, v in perf.items() if isinstance(v, int)}
             else:
                 perf = dict.fromkeys(rows[0], 0)
             size = (plan["words"]+15)//16*64
-            perf.update(plan, program=kernel(job[0]), block_words=STRIDE[job[0]], mode=job[2],
-                        uuid=info["uuid"], size=job[1], sample=0, guard=0,
+            perf.update(plan, program=kernel(job.program), block_words=STRIDE[job.program], mode=job.mode,
+                        uuid=info["uuid"], size=job.size, sample=0, guard=0,
                         cu=i, group=2 if i == 1 else 0x10002, bo_address=unit["base"] if i == 1 else second_base,
                         h2d_bytes=3*size, d2h_bytes=size, h2d_ns=17, config_ns=19, run_ns=1000000,
                         status_ns=21, d2h_ns=23, e2e_ns=1000080, start_ns=i*50 if size else 0,
@@ -61,13 +64,16 @@ def test(build):
             rows.append(perf)
         return rows
 
-    job = ("vec4096", 8205, "parallel")
+    job = Job("vec4096", 8205, "parallel")
     raw = sample(job, unit["base"] + (1 << 20))
 
     def check(rows, task=job, warmup=0):
         return check_sample(rows, info, task, model, False, 0, warmup)
 
     check(raw)
+    check(raw, job._replace(cut=1))
+    reject(lambda: check(raw, job._replace(cut=2)))
+    reject(lambda: list(job._replace(cut=3).plans(2)))
     reject(lambda: check(raw, warmup=1))
     reject(lambda: check(raw[:1]))
     reject(lambda: check(raw[::-1]))
@@ -81,12 +87,12 @@ def test(build):
         changed = [raw[0], dict(raw[1], **{key: bad})]
         reject(lambda: check(changed))
 
-    serial = ("vec4096", 8205, "serial")
+    serial = job._replace(mode="serial")
     rows = sample(serial, unit["base"] + (1 << 20))
     reject(lambda: check(rows, serial))
     rows[1]["start_ns"] = 300001
     check(rows, serial)
-    single = ("vec4096", 1, "parallel")
+    single = job._replace(size=1)
     rows = sample(single, unit["base"] + (1 << 20))
     check(rows, single)
     for key in ("cycles", "axi_rd_sum", "replay", "flush_cycles"):
@@ -126,6 +132,11 @@ def test(build):
         raise ValueError("加速比、扩展效率或单核基准错误")
     reject(lambda: normalize(comparison + [pair]))
     reject(lambda: normalize([comparison[2], dict(pair, words=1)]))
+    biased = dict(pair, cut=1)
+    normalize([comparison[2], biased, dict(pair, mode="serial", run_ns=550),
+               dict(pair, mode="serial", cut=1, run_ns=500)])
+    if biased["run_serial_over_parallel"] != 2:
+        raise ValueError("没有按相同的切点比较串行和并行")
     print("grid 样本检查通过，覆盖并发、串行、空闲、同通道、双通道和异常输入")
 
 
