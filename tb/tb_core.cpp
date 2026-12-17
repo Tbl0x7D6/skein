@@ -50,7 +50,7 @@ namespace {
 
 // 和黄金模型的默认值保持一致（tools/src/case.rs 的 SMEM_BYTES / GMEM_BYTES）
 constexpr uint32_t SMEM_BYTES = 32 * 1024;
-constexpr uint32_t GMEM_BYTES = 1 << 20;
+constexpr uint32_t GMEM_BYTES = skein::BO_BYTES;
 
 // 调试扫描口（见 rtl/core/SK_core.sv）
 constexpr uint8_t DBG_M = 0x20;

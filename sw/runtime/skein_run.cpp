@@ -20,58 +20,12 @@
 //!   追加 --warmup 3 --repeat 31 --csv samples.csv，预热和正式样本都逐项校验。
 //!   矩阵乘可加 --random-first，第一次预热用与 RTL 对拍相同的随机矩阵。
 
-#include <xrt/xrt_bo.h>
-#include <xrt/xrt_device.h>
-#include <xrt/xrt_kernel.h>
-#include "skein_abi.h"
-
-#include <algorithm>
-#include <chrono>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <fstream>
-#include <stdexcept>
-#include <string>
-#include <vector>
+#include "skein_device.h"
 
 namespace {
 
-// 控制寄存器（和 rtl/top/SK_ctrl.sv、docs/design.md §5.6 一致）
-constexpr uint32_t REG_CTRL      = 0x000;
-constexpr uint32_t REG_GRID      = 0x010;
-constexpr uint32_t REG_BLOCK_DIM = 0x014;
-constexpr uint32_t REG_PTR_A     = 0x018;
-constexpr uint32_t REG_PTR_B     = 0x01C;
-constexpr uint32_t REG_PTR_C     = 0x020;
-constexpr uint32_t REG_ARG0      = 0x024;
-constexpr uint32_t REG_ARG1      = 0x028;
-constexpr uint32_t REG_ARG2      = 0x02C;
-constexpr uint32_t REG_BASE_LO   = 0x030;
-constexpr uint32_t REG_BASE_HI   = 0x034;
-constexpr uint32_t REG_IMEM_ADDR = 0x038;
-constexpr uint32_t REG_IMEM_DATA = 0x03C;
-constexpr uint32_t REG_IMEM_WE   = 0x040;
-constexpr uint32_t REG_STATUS    = 0x044;
-constexpr uint32_t REG_SHAPE     = 0x048;
-constexpr uint32_t REG_DBG_ADDR  = 0x04C;
-constexpr uint32_t REG_DBG_SEL   = 0x050;
-constexpr uint32_t REG_DBG_DATA  = 0x054;
-
-// 调试扫描地址（docs/design.md §13）
-constexpr uint8_t DBG_PERF_CYCLE = 0x30;
-constexpr uint8_t DBG_PERF_RETIRED = 0x32;
-
-// kernel.xml 里 `gmem_base`（连 m_axi_gmem 的那个指针参数）的 id 是 8，
-// 前面 0..7 全是标量寄存器参数。BO 必须按这个参数的 memory group 分配，
-// 早先写成 group_id(0)（= 标量参数 grid_dim）时 XRT 会去分配 host/userptr BO，
-// 直接报 "failed to allocate userptr bo: Operation not permitted"。
-constexpr int ARG_GMEM_BASE = 8;
-
-// BO 里的布局（字节偏移，通过 S_PTR_* 传给程序）
+using namespace skein;
 constexpr uint32_t PTR_A = 0x1000;
-constexpr uint32_t BO_BYTES = 1u << 20;
-constexpr uint32_t SENTINEL = 0xcafecafeu;  // 两个负载的合法结果都不会取到该值
 
 struct Args {
     std::string xclbin;
@@ -86,10 +40,6 @@ struct Args {
     bool smoke = false;
     bool stats = false;
 };
-
-[[noreturn]] void die(const std::string& message) {
-    throw std::runtime_error(message);
-}
 
 Args parse_args(int argc, char** argv) {
     Args args;
@@ -149,109 +99,26 @@ Layout layout(const Args& args) {
     return {0x8000, args.workload == "vecadd_pad" ? 0x12000u : 0x10000u, 1024, 1024};
 }
 
-std::vector<uint32_t> load_words(const std::string& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) die("打不开 " + path);
-    std::vector<char> bytes((std::istreambuf_iterator<char>(file)),
-                            std::istreambuf_iterator<char>());
-    if (bytes.size() % 4 != 0) die(path + " 不是 4 字节对齐的镜像");
-    if (bytes.empty() || bytes.size() / 4 > skein::IMEM_WORDS)
-        die(path + " 的镜像长度必须在 1 到 " + std::to_string(skein::IMEM_WORDS) + " 字之间");
-    std::vector<uint32_t> words;
-    for (size_t i = 0; i < bytes.size(); i += 4) {
-        uint32_t word = 0;
-        std::memcpy(&word, bytes.data() + i, 4);
-        words.push_back(word);
-    }
-    return words;
-}
-
-class Runner {
+class Runner : public ComputeUnit {
   public:
-    explicit Runner(const Args& args) : device_(0) {
-        uuid_ = device_.load_xclbin(args.xclbin);
-        // CU 默认是 shared 访问，XRT 2.21 在 shared 下会拒绝 read_register /
-        // write_register（"Cannot read or write kernel with shared access"），
-        // 所以显式开 exclusive。
-        kernel_ = xrt::kernel(device_, uuid_, "SK_afu", xrt::kernel::cu_access_mode::exclusive);
-        shape_ = read(REG_SHAPE);
-        if (!lanes() || !warps()) die("无效的 SHAPE");
-        group_ = kernel_.group_id(ARG_GMEM_BASE);
-        bo_ = xrt::bo(device_, BO_BYTES, group_);
-        map_ = bo_.map<uint32_t*>();
-        std::memset(map_, 0, BO_BYTES);
-    }
-
-    uint32_t read(uint32_t offset) { return kernel_.read_register(offset); }
-    void write(uint32_t offset, uint32_t value) { kernel_.write_register(offset, value); }
-    uint32_t lanes() const { return shape_ & 0xffu; }
-    uint32_t warps() const { return (shape_ >> 8) & 0xffu; }
-    std::string uuid() const { return uuid_.to_string(); }
-    int group() const { return group_; }
-    uint64_t base() const { return bo_.address(); }
-
-    uint32_t dbg(uint8_t addr, uint32_t wid = 0, uint32_t lane = 0) {
-        if (wid >= warps() || lane >= lanes()) die("扫描口坐标超出 SHAPE");
-        write(REG_DBG_SEL, skein::dbg_sel(lanes(), wid, lane));
-        write(REG_DBG_ADDR, addr);
-        return read(REG_DBG_DATA);
-    }
-
-    void load_imem(const std::vector<uint32_t>& image) {
-        if (!(read(REG_CTRL) & 4)) die("写 IMEM 前 CU 仍忙");
-        for (size_t i = 0; i < image.size(); i++) {
-            write(REG_IMEM_ADDR, (uint32_t)i);
-            write(REG_IMEM_DATA, image[i]);
-            write(REG_IMEM_WE, 1);
-        }
-        // 读回同一设备的寄存器，让此前的 PCIe 写先完成。
-        if (read(REG_SHAPE) != shape_) die("写 IMEM 后 SHAPE 改变");
-    }
+    using ComputeUnit::ComputeUnit;
 
     void run(const Args& args, const Layout& data) {
-        uint64_t address = base();
-        write(REG_BASE_LO, (uint32_t)address);
-        write(REG_BASE_HI, (uint32_t)(address >> 32));
-        write(REG_GRID, args.grid);
-        write(REG_BLOCK_DIM, args.block_dim);
-        write(REG_PTR_A, PTR_A);
-        write(REG_PTR_B, data.b);
-        write(REG_PTR_C, data.c);
-        write(REG_ARG0, data.arg0);
-        write(REG_CTRL, 1);
-        uint32_t ctrl = 0;
-        // 每次 AXI-Lite 读 ≈ 1–2 µs（PCIe），2 千万次≈ 20–40 s：sgemm 只要几 ms，
-        // 真挂了就早点报出来
+        configure(args.grid, args.block_dim, PTR_A, data.b, data.c, data.arg0);
+        start();
         for (long poll = 0; poll < 20000000; poll++) {
-            ctrl = read(REG_CTRL);
-            if (ctrl & 0x2u) break;             // bit1 = done
+            if (done()) return check_status();
         }
-        if (!(ctrl & 0x2u)) die("等 done 超时");
-        uint32_t status = read(REG_STATUS);
-        if (status != 0) {
-            char buf[64];
-            std::snprintf(buf, sizeof buf, "STATUS = %u（0x%x）", status, status);
-            die(buf);
-        }
+        die("等 done 超时");
     }
 
-    uint32_t* at(uint32_t offset) { return map_ + offset / 4; }
     void upload(const Layout& data) {
         for (auto offset : {PTR_A, data.b, data.c})
-            bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE, data.bytes(), offset);
+            ComputeUnit::upload(offset, data.bytes());
     }
     void download(const Layout& data) {
-        bo_.sync(XCL_BO_SYNC_BO_FROM_DEVICE, data.bytes(), data.c);
+        ComputeUnit::download(data.c, data.bytes());
     }
-
-  private:
-    xrt::device device_;
-    xrt::uuid uuid_;
-    xrt::kernel kernel_{};
-    xrt::bo bo_{};
-    int group_ = -1;
-    uint32_t shape_ = 0;
-    uint32_t* map_ = nullptr;
 };
 
 // 和 tools/src/case.rs 一样的生成器
@@ -291,12 +158,7 @@ std::vector<uint32_t> prepare(uint32_t* a, uint32_t* b, const Layout& data, bool
     return expected;
 }
 
-using Clock = std::chrono::steady_clock;
-auto ns(Clock::time_point a, Clock::time_point b) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
-}
-
-void measure(Runner& runner, const Args& args) {
+void measure(Runner& runner, const Args& args, const std::string& uuid) {
     const Layout data = layout(args);
     auto a = runner.at(PTR_A);
     auto b = runner.at(data.b);
@@ -337,7 +199,7 @@ void measure(Runner& runner, const Args& args) {
         if (i < args.warmup) continue;
 
         if (csv.is_open()) {
-            csv << (i - args.warmup) << ',' << runner.uuid() << ',' << runner.lanes() << ','
+            csv << (i - args.warmup) << ',' << uuid << ',' << runner.lanes() << ','
                 << runner.warps() << ',' << args.block_dim << ',' << runner.group() << ','
                 << runner.base() << ',' << PTR_A << ',' << data.b << ',' << data.c << ','
                 << data.words << ',' << 3*data.bytes() << ',' << data.bytes() << ','
@@ -365,9 +227,11 @@ int main(int argc, char** argv) try {
     std::vector<uint32_t> image;
     if (!args.smoke) image = load_words(args.image);
     const auto init = Clock::now();
-    Runner runner(args);
+    Device board(args.xclbin);
+    Runner runner(board);
+    auto uuid = board.uuid.to_string();
     const auto ready = Clock::now();
-    std::printf("UUID=%s group=%d BO=0x%llx init_us=%.3f\n", runner.uuid().c_str(),
+    std::printf("UUID=%s group=%d BO=0x%llx init_us=%.3f\n", uuid.c_str(),
                 runner.group(), (unsigned long long)runner.base(), ns(init, ready) / 1e3);
 
     std::printf("xclbin: %s\n", args.xclbin.c_str());
@@ -389,7 +253,7 @@ int main(int argc, char** argv) try {
     const auto begin = Clock::now();
     runner.load_imem(image);
     std::printf("imem_words=%zu imem_us=%.3f\n", image.size(), ns(begin, Clock::now()) / 1e3);
-    measure(runner, args);
+    measure(runner, args, uuid);
     return 0;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "错误：%s\n", error.what());

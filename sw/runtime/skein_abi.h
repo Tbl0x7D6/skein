@@ -6,6 +6,8 @@
 
 namespace skein {
 constexpr uint32_t IMEM_WORDS = 4096;  // SK_IMEM_KB * 1024 / 4
+constexpr uint32_t BO_BYTES = 1u << 20;   // SK_GMEM_KB * 1024，每个 CU 一份
+constexpr uint32_t SENTINEL = 0xcafecafeu;  // 未写的输出字
 
 // SK_perf 的调试地址。保留 0x44..0x52 给按指令类的退休计数。
 struct PerfCounter {
