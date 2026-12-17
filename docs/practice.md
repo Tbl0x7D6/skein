@@ -336,7 +336,7 @@ CSV 仅记录 `S_RUN`，收尾写回要看 JSON 的 `flush_cycles` 和 `cycles`�
 | 用 `integer` 做可综合循环变量 | `genvar` / `for` + 常量边界 |
 | 手写魔数位宽（`data[31:8]`） | 用 `$bits` / 参数化宽度 |
 
-## 2. U250 上板（P6）
+## 2. U250 上板
 
 ### 2.1 打包
 
@@ -398,7 +398,9 @@ sudo reboot
 sudo xrt-smi examine    # Device Ready 应为 Yes，Shell 是 ..._shell_4_1
 ```
 
-在板卡机上跑 XRT 通常要特权（用户不在 render 组时），命令前面加 `sudo`。
+先按当前用户的设备权限运行。R7 板卡机的 XRT 2.21.75 使用 `/usr/bin/xrt-smi` 和
+系统动态库，当前用户可访问 U250 的 render 节点。这里不需要加载另一套
+`/opt/xilinx/xrt/setup.sh`，混用会让 `xrt-smi` 到错误目录找 `libxrt_core.so.2`。
 编译主机程序前先装 `uuid-dev`（XRT 头文件依赖 `uuid/uuid.h`）。
 
 ### 2.3 主机程序
@@ -427,7 +429,7 @@ while (!(krnl.read_register(0x000) & 2)) {}     // 轮询 done
 
 主机读 `SHAPE` 后检查 `--bdim` 是否为整 warp 且不超过容量。内置负载没有按
 `BID` 分工，只接受 `--grid 1`。IMEM 镜像需为 1–4,096 个小端指令字。
-运行前先填充输出区，运行后从主机侧独立计算所有结果。下面从仓库根目录编译并
+主机预先计算 CPU 参考，每次启动前填充输出区，下载后逐项比对。下面从仓库根目录编译并
 检查 8 线程的 64×64 矩阵乘，编译机和板卡机分开时还需复制汇编所得的镜像。
 
 ```bash
@@ -442,7 +444,8 @@ sudo sw/runtime/skein_run --xclbin build/u250_150/skein.xclbin \
 从旧镜像读出的零不能用来判断并发。测在途数需用 R6 的 RTL 和主机程序。若要换成
 `make bench` 生成的 `build/bench/latency-20/rowmajor/rowmajor.bin`，
 仍用 `--workload sgemm64`，将 `--bdim` 设为 16。目录里的 20 只用于 RTL 测试台，
-板上等待取决于平台。生成的四个分块版本都固定 16 线程，不能沿用上例的 8 线程。
+板上等待取决于平台。四个分块版本把线程数编入了程序。`bench` 下用 16 线程，
+`bench-4x8`、`bench-8x4` 下按目录名取 16 或 32 线程，不能沿用上例的 8 线程。
 
 ### 2.4 板卡限制与 SLR/DDR 映射
 
@@ -450,12 +453,12 @@ sudo sw/runtime/skein_run --xclbin build/u250_150/skein.xclbin \
   P6 镜像的 `device_topology` 把 `DDR[0..3]` 分别标为 SLR0–3。
   `link_slr2.cfg` 指定 CU 在 SLR2、数据走 `DDR[1]`。只看配置不能断定路径局限在
   同一区域，实际跨区连线需查带平台的布线报告，见[计划 R7](plan.md#r7-单核选型与上板)。
-- SLR0 最挤：XDMA/interconnect/`clkwiz_aclk_kernel_*` 都在里面，整个设计在 SLR0 已经
-  占到约 28% 的 CLB；SLR2 约 6%，SLR3 基本是空的。P6.3 把 CU 钉在 SLR0 时，512-bit
-  AXI 打进去会堵到拥堵等级 6、全局布线几小时不收敛；换 SLR 是首选手段。
+- P6.3 把 CU 钉在 SLR0 时，那里已有 XDMA、互连和时钟逻辑，512 位 AXI 布线出现
+  6 级拥塞。换形状、bank 或平台版本后，用实际布线结果重新检查热点。
 - 板上有 16 GB × 4 个 bank（bank3 报成 MEM_DRAM）+ 4 × 128 KB PLRAM，v0.1 只用其中
   一个 bank。主机把 BO 地址写进 `GMEM_BASE`（0x30/0x34）告诉核，所以换 bank 不用改
-  RTL：BO 由 XRT 按 kernel 的 `sp` 映射分配，基址可能是 0x4/0x5/0x6_0000_0000。
+  RTL。BO 由 XRT 按 kernel 的 `sp` 映射分配。此平台 bank1 的起点为
+  `0x5000000000`，bank2 为 `0x6000000000`，每次以 `bo.address()` 为准。
 - 平台 shell 占掉约 15% 资源，U250 留给用户的是 1,488,120 LUT / 10,634 DSP（空闲
   SLR2/SLR3 的 LUT/BRAM 都在这个预算里，钉 SLR 只是选地方放）。
 
@@ -520,3 +523,96 @@ sudo xrt-smi examine -r platform | grep -E "XSA Name|Logic UUID"
 2. **`read_register`/`write_register` 要 CU 独占访问**：`xrt::kernel` 默认是 shared，
    XRT 2.21 下会抛 `Cannot read or write kernel with shared access`；构造时传
    `xrt::kernel::cu_access_mode::exclusive`。
+
+### 2.8 单核选型与复测
+
+[实验结果和取舍](plan.md#r7-单核选型与上板)按 lane × warp 记形状。下面以一个形状为例，
+换形状时把 `shape` 改成 `4x4`、`4x8` 或 `8x4`。完整平台链接耗时较长，两个 bank 共用
+同一个已校验的 `.xo`。保留 `--save-temps`，用于检查实际的互连和布线路径。
+
+**编译机**　先准备 Vitis / Vivado 2022.1 及 `xilinx_u250_gen3x16_xdma_4_1_202210_1`。
+若平台装在别处，设置 `PLATFORM` 为对应的 `.xpfm` 绝对路径。以下用 Bash 从仓库根目录执行。
+
+```bash
+unset XILINX_XRT
+set -euo pipefail
+shape=8x4
+base="$PWD/build/u250-r7"
+./syn/u250/build_xo.sh "$base/$shape" --shape "$shape"
+export XO="$base/$shape/SK_afu.xo" FOREGROUND=1 KERNEL_FREQ=150
+for bank in 1 2; do
+    out="$base/$shape-d$bank"
+    cfg=syn/u250/link_slr2.cfg
+    if [[ $bank == 2 ]]; then cfg=syn/u250/link_slr2_ddr2.cfg; fi
+    ./syn/u250/build_xclbin_alt.sh "$out" "$cfg" --save-temps \
+        --vivado.synth.jobs 3 --vivado.impl.jobs 1
+    python3 syn/u250/check_link.py "$out"
+done
+```
+
+[链接检查](../syn/u250/check_link.py)从真实镜像的 `CONNECTIVITY` 沿参数 8 找
+`IP_LAYOUT` 中的 CU 和 `MEM_TOPOLOGY` 中的 bank，核对编译选项、工程头文件、
+`ulp.bd` 中的数据段和时钟。再用 [Vivado 脚本](../syn/u250/report_link.tcl)
+打开同一实现目录下的布线检查点。若有多个检查点，使用 `--checkpoint` 指定最终
+实现对应的 `*_routed.dcp`。在 `audit/` 下查看以下文件。
+
+| 文件 | 用它回答的问题 |
+|---|---|
+| `placement.txt`、`cu.rpt`、`memory.rpt`、`region.rpt` | CU 放在哪，分别用了多少资源？用户分区统计包含核和内存子系统。 |
+| `timing.rpt`、`paths.tsv`、`route.rpt` | 全设计是否满足建立、保持和脉宽约束？最慢路径从哪个时钟到哪个时钟？可布线的网是否全部布完？ |
+| `slr.rpt`、`congestion.rpt` | 各边界的 SLL 用量、布局结束和布线开始时的拥塞窗口分别是多少？ |
+| `crossings.tsv`、`crossing.rpt`、`memory_or_cu.rpt` | 哪条信号跨区？它的物理驱动、负载和相关时序路径在哪里？有对应跨区网才有后两种报告。 |
+| `manifest.json` | 哪个 `.xo`、BD、DCP 和 `.xclbin` 对应本次结果？文件中保留 SHA-256、UUID、实际频率、bank、资源和时序。 |
+
+`crossings.tsv` 只计有放置原语作为驱动和负载的信号。先按 `PARENT` 合并层次分段，
+再按源和目的的 `SLR_INDEX` 取每张网、每个目的区的一对引脚。全局时钟、固定 shell
+边界、未放置的黑盒引脚和穿越多道边界的连接都会使该口径与 `slr.rpt` 的物理 SLL 数有差异。
+用层次名和 BD 连线区分主机流量、CU 请求、共享的返回通路。拥塞级别描述的是某个阶段
+的窗口，最终有无未布通的网看 `route.rpt`。
+
+**测试程序**　用同一提交在有 Verilator 和 Cargo 的机器上执行 `make -j3 board-check`。
+它会跑 `make bench-shapes`，再用 RTL 计数和人为错误测试检查器。若需跨机器复测，
+将以下文件按相同的相对路径复制到板卡机。无需把整个 Vivado 工程复制过去。
+
+- `sw/runtime/` 中的源码和构建脚本、[board_bench.py](../sw/tests/board_bench.py)。
+- `build/bench-shapes/report.csv` 和 `build/bench/latency-20/<程序>/<程序>.bin`。
+  4×8 和 8×4 使用 `build/bench-<形状>/{16,32}/latency-20/` 下的对应文件。
+- 每个链接目录下的 `skein.xclbin` 和 `audit/manifest.json`。
+
+**板卡机**　以下脚本针对单张 U250、XRT 2.21 的 `xrt-smi` JSON 格式。先确认设备
+空闲、`XSA Name` 为 `xilinx_u250_gen3x16_xdma_shell_4_1`。若仍是 base，见 §2.6。
+每次选一个新的板测输出目录，保留原始样本。
+
+```bash
+xrt-smi examine -r platform
+./sw/runtime/build.sh
+shape=8x4
+for bank in 1 2; do
+    python3 sw/tests/board_bench.py "build/u250-r7/$shape-d$bank" build \
+        "build/board-r7/$shape-d$bank" --warmup 5 --repeat 51 || exit 1
+done
+```
+
+脚本先核对时序与 SHA-256，做寄存器读写 smoke，然后运行三种向量加和五版整数矩阵乘。
+每次读回实际 SHAPE、设备地址、程序工作量和计数，检查与 RTL 一致的退休数、有效 lane、
+乘加数、共享内存轮次等。允许真机的等待和重发数变化。最后核对 XRT 的镜像 UUID、
+`DATA_CLK`、DDR 地址范围和整个实验的 DMA 字节增量，预热也计入字节量。其他进程在同一张
+卡上同时传输会污染这个对照。`run.json` 记录输入、主机程序和输出摘要，`summary.csv`
+给出各列中位数与周期、端到端时间的 P10、P90，逐次记录在 `<线程数>-<程序>.csv`。
+
+**读数方法**　核内时间取 `SK_perf.cycles` 除以实际 `DATA_CLK` 的 MHz 数，单位是 µs。
+成功启动的周期包含 RUN 和结束写回。端到端时间用主机单调时钟量一次热启动，
+从第一个 `bo.sync(TO_DEVICE)` 前到最后一个 `bo.sync(FROM_DEVICE)` 后。
+`launch_ns` 包含参数写入、启动、设备执行、轮询和状态读取，核内时间已在其中。
+每个样本都满足 `e2e_ns = h2d_ns + launch_ns + d2h_ns`。各列分别取中位数后，
+三项不必恰好相加。设备初始化和 IMEM 写入另记在日志，输入生成、CPU 校验和调试口
+读计数都在计时区间外。
+
+| 程序 | BO 内 A / B / C 字节偏移 | 每次上传 A、B、C | 每次下载 C |
+|---|---|---:|---:|
+| 普通、独立行向量加 | `0x1000 / 0x8000 / 0x10000` | 12 KiB | 4 KiB |
+| 挪开 C 的向量加 | `0x1000 / 0x8000 / 0x12000` | 12 KiB | 4 KiB |
+| 五版矩阵乘 | `0x1000 / 0x6000 / 0x10000` | 48 KiB | 16 KiB |
+
+三段上传各调用一次 `sync`，下载只传 C。C 每轮都填 `0xcafecafe` 并上传，故漏写时
+无法沿用上一轮的正确值。BO 仍为 1 MiB。上表是有效载荷，不含 PCIe 包头。

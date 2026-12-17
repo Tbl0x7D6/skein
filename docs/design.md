@@ -711,7 +711,7 @@ M5 对照中，`SK_COALESCE=0` 让每个 lane 独自成组。`SK_L1=0` 时只处
 旁路读从整行提取需要的区间，旁路写带字节使能，不分配缓存行。两种模式都先在
 LSU 按 §5.5 检查整个请求的对齐和范围。
 
-## 9. 主机接口（P6）
+## 9. 主机接口
 
 GPU 顶层做成标准 Vitis RTL kernel（`rtl/top/SK_afu.sv`）：
 
@@ -730,13 +730,17 @@ GPU 顶层做成标准 Vitis RTL kernel（`rtl/top/SK_afu.sv`）：
 BO 的地址可能超过 4 GB，而 ISA 的寄存器只有 32 位。目前只用一块 BO，所有 `PTR_*`
 都是它内部的偏移（和 case 里用绝对偏移的写法一致，仿真里 base = 0）。
 
-所有 AXI 通道严格遵守 AXI4 握手（`valid` 不能因为 `ready` 撤销）。打包和上板步骤见
-[practice.md](practice.md) §2。
+AXI 发送方拉高 `valid` 后，在与 `ready` 握手前保持它和负载不变。控制口与存储口
+承担不同的工作。PCIe 上传 A、B、C 是从主机往 DDR 搬数据，核执行 LDG、STG 时走
+板上的 AXI 主口。一次 PCIe 上传后可以发生多次核内读写。两个接口的字节数和等待
+时间分别计量，见[上板复测](practice.md#28-单核选型与复测)。
 
 ## 10. 时钟与复位
 
-- 单时钟域 `aclk`；同步复位、低有效（`aresetn`）。
-- 上板时平台提供 `aclk_kernel_00`（U250 默认 300 MHz，先降到 200 MHz 跑通）。
+- 核内使用单时钟域，同步复位、低有效。包装层端口为 `ap_clk`、`ap_rst_n`。
+- U250 的 `ss_ucs/aclk_kernel_00` 驱动 `ap_clk`，在镜像和 XRT 中名为 `DATA_CLK`。
+  完整链接请求 150 MHz。XRT 同时显示的 500 MHz `KERNEL_CLK` 对应 `aclk_kernel_01`。
+  [独立实现](../syn/impl_afu.tcl)的 5 ns 约束用于比较核本身的时序余量。
 - 所有跨模块信号必须寄存，规则见 [practice.md](practice.md) §1。
 
 ## 11. 开放问题

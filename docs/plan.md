@@ -1146,7 +1146,7 @@ python3 cases/bench/compare.py build --impl build/impl/5.000ns
 
 在仓库根目录运行。默认配置的 `make regress` 包含 Rust 格式检查、Clippy、测试、
 RTL lint、寄存器堆单元测试、双仿真器对拍、协议注错、三种形状、逐拍发射和访存、
-4×4 与 4×8 基准、1 / 2 / 4 项缺失对照和构建脚本检查。
+三种形状的固定工作量基准、板测检查器、1 / 2 / 4 项缺失对照和构建脚本检查。
 `make m5`、`make lsu-xsim`、`make synth`、`make impl` 以及上板步骤单独运行。
 
 ```bash
@@ -1155,7 +1155,7 @@ make fetch       # 包含 make bench
 make lsu         # 包含 make bench
 make mshr        # 各深度独立编译，不用改 SK_config.vh
 make shapes
-make bench-4x8
+make board-check # 包含 bench、bench-4x8、bench-8x4 和 bench-shapes
 make regfile
 make wave CASE=cases/directed/regfile.toml
 cargo run --quiet --manifest-path tools/Cargo.toml --bin skein-run -- \
@@ -1196,7 +1196,9 @@ done
   可传生成的 TOML 给 `skein-case --stats` 复查，命令见[工程手册](practice.md#191-用波形核对计数)。
 - `make fetch` 还生成 `build/fetch/warp1.csv` 到 `warp4.csv` 和同名 JSON。
   `cycle,wid,pc` 分别为相对首次发射的拍号、warp 编号和指令字地址。
-  `make bench-4x8` 的报告在 `build/bench-4x8/16/` 和 `build/bench-4x8/32/`。
+- `make bench-shapes` 的报告在 `build/bench-shapes/`，每种形状的程序与快照位于
+  `build/bench/` 和 `build/bench-<形状>/<线程数>/`。`make board-check` 另外用这些
+  快照测试板测检查器。真实 U250 复测见[工程手册](practice.md#28-单核选型与复测)。
 - `make m5` 运行 base（无合并、无 L1）、coal（仅合并）、full（合并和 L1）。
   每组的日志和快照保存在 `build/m5/` 下，全部成功后汇总到 `build/m5/report.txt`。
   `make build-check` 用替身检查脚本错误路径，真实打包与链接见[工程手册](practice.md) §2.1。

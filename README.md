@@ -19,7 +19,8 @@ R5 [分开调度共享和全局访存](docs/plan.md#r5-共享内存与访存调�
 R6 [允许不同 warp 的 L1 缺失重叠](docs/plan.md#r6-验收记录)，默认保留 4 个缺失记录项
 （MSHR）。4×4 跑相同的独立行向量加，AXI 额外延迟 80 拍时，从 1 项到 4 项，
 核内周期从 21,746 降至 12,545。四个 warp 若访问同一行，实际读峰值仍是 1。
-这些周期来自 RTL 仿真，R6 的平台链接和板测计划见 [R7](docs/plan.md#r7-单核选型与上板)。
+这些周期来自 RTL 仿真。[R7](docs/plan.md#r7-单核选型与上板)固定输入和总计算量，
+比较加宽 warp 与增加驻留 warp 对单核吞吐、单位 LUT 吞吐及端到端时间的影响。
 
 ## 快速上手
 
@@ -47,17 +48,23 @@ make mshr                                                        # 4×4 对比 1
 make bench                                                       # 4×4 运行 16 个程序，扫描三档 AXI 延迟，另验随机矩阵
 make fetch                                                       # 包含 bench，逐拍检查 1–4 个活跃 warp 的发射
 make bench-4x8                                                   # 4×8，比较 16 和 32 线程平分同样的工作
+make bench-8x4                                                   # 8×4，同样跑 16 和 32 线程
+make -j3 bench-shapes                                            # 三种形状共 240 组计时、25 组随机输入
+make -j3 board-check                                             # 包含 bench-shapes，无需 XRT 和板卡
 make -j4 regress                                                # Rust、RTL lint、对拍、协议、形状、取指、访存、基准和构建检查
 ```
 
-上板：
+完整的打包、链接、板测命令见[工程手册 §2.8](docs/practice.md#28-单核选型与复测)。
+下面以 4×4、SLR2、DDR[1] 为例。在安装 Vitis 2022.1 的机器上运行前四行。
+在板卡机上确认 XDMA shell 已就绪，再用同一镜像和对拍过的输入做验收。
 
 ```bash
-./syn/u250/build_xo.sh build/u250                                # RTL → .xo（Vivado package_xo 流程）
-KERNEL_FREQ=150 ./syn/u250/build_xclbin_alt.sh build/u250_150 syn/u250/link_slr2.cfg
-# 链接完成后，板卡机上按 practice.md §2.3、§2.6 编译主机、确认 shell
+./syn/u250/build_xo.sh build/u250 --shape 4x4
+FOREGROUND=1 KERNEL_FREQ=150 ./syn/u250/build_xclbin_alt.sh build/u250_150 syn/u250/link_slr2.cfg --save-temps
+python3 syn/u250/check_link.py build/u250_150
+make -j3 board-check
 ./sw/runtime/build.sh
-sudo sw/runtime/skein_run --xclbin <xclbin> --image <vecadd.bin> --workload vecadd
+python3 sw/tests/board_bench.py build/u250_150 build build/board-r7/4x4-d1
 ```
 
 第一次看流水线，运行 `make fetch` 后对照 `build/fetch/warp1.csv` 和
@@ -66,7 +73,8 @@ sudo sw/runtime/skein_run --xclbin <xclbin> --image <vecadd.bin> --workload veca
 
 `make bench` 生成 `build/bench/report.md` 和 `report.csv`，固定 16 线程和工作量，
 用 `perf.cycles` 计算核内吞吐。`make bench-4x8` 的两份报告在
-`build/bench-4x8/16/` 和 `build/bench-4x8/32/`。读报告时可跟着
+`build/bench-4x8/16/` 和 `build/bench-4x8/32/`，8×4 的路径同理。
+`make bench-shapes` 汇总到 `build/bench-shapes/report.md` 和 `report.csv`。读报告时可跟着
 [波形示例](docs/practice.md#191-用波形核对计数)区分发射空拍、译码重发和可重叠的访存等待。
 
 执行 `make lsu` 后，对照[两条 warp 的程序](cases/directed/lsu_overlap.s)查看
