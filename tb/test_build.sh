@@ -12,7 +12,7 @@ export PATH="$tmp/bin:$PATH"
 unset MAKEFLAGS MFLAGS MAKEOVERRIDES BUILD XO VIVADO BUILD_RC LINK_RC IMPL_MSHRS IMPL_SHAPES IMPL_PERIOD
 
 # 已构建时不重编。改头文件或核内检查器后，各种模型都应带断言重编。
-for model in obj_core/tb_core obj_core_trace/tb_core_trace obj_protocol_coal/tb_protocol obj_4x8/tb_core \
+for model in obj_core/tb_core obj_core_trace/tb_core_trace obj_protocol_coal/tb_protocol obj_4x8/tb_core obj_8x4/tb_core \
              obj_mshr1/tb_core obj_protocol_mshr2/tb_protocol; do
     mkdir -p "build/${model%/*}"
     touch "build/$model"
@@ -133,6 +133,20 @@ syn/u250/build_xo.sh >full.log
 unzip -p build/u250_lean/SK_afu.xo '*/SK_config.vh' > lean.vh
 for flag in SK_L1 SK_COALESCE; do
     grep -Eq "^.define +$flag +0" lean.vh
+done
+unzip -p build/u250/SK_afu.xo '*/SK_config.vh' | cmp rtl/SK_config.vh -
+for shape in 4x4 4x8 8x4; do
+    syn/u250/build_xo.sh "build/$shape" --shape "$shape" >>full.log
+    unzip -p "build/$shape/SK_afu.xo" '*/SK_config.vh' >shape.vh
+    grep -Eq "^.define +SK_NUM_LANES +${shape%x*}\\b" shape.vh
+    grep -Eq "^.define +SK_NUM_WARPS +${shape#*x}\\b" shape.vh
+    grep -Eq '^.define +SK_L1 +1\b' shape.vh
+done
+for args in '--shape' '--shape 8x8' '--shape 4x8 --shape 4x4' '--lean --bad'; do
+    if syn/u250/build_xo.sh build/u250 $args >>full.log 2>&1; then
+        echo "漏报错误打包参数 $args"
+        exit 1
+    fi
 done
 unzip -p build/u250/SK_afu.xo '*/SK_config.vh' | cmp rtl/SK_config.vh -
 if BAD_DEPTH=99 syn/u250/build_xo.sh; then echo '漏报在途深度不符'; exit 1; fi
