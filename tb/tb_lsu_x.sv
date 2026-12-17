@@ -17,10 +17,11 @@ module tb_lsu_x;
         .push_rd_i(5'd5), .push_pc_i(16'd3), .busy_o(busy), .done_o(done),
         .smem_valid_o(issue), .smem_we_o(we), .smem_req_mask_o(req),
         .sm_wb_stall_i(stall), .sm_wb_mask_o(wb), .sm_wb_wid_o(sm_wid), .sm_wb_addr_o(sm_rd),
-        .gm_req_start_o(start), .gm_done_i(gm_done), .gm_wb_wid_o(gm_wid),
+        .gm_req_ready_i(1'b1), .gm_req_start_o(start), .gm_req_wid_o(gm_wid),
+        .gm_done_i(gm_done), .gm_wb_wid_i(2'd0),
         .gm_wb_addr_o(gm_rd), .gm_fault_i(1'b0), .fault_o(fault),
         .smem_addr_o(), .smem_wdata_o(), .gm_req_we_o(), .gm_req_mask_o(),
-        .gm_req_addr_o(), .gm_req_wdata_o(), .fault_code_o(), .fault_wid_o(), .fault_pc_o(),
+        .gm_req_addr_o(), .gm_store_data_o(), .fault_code_o(), .fault_wid_o(), .fault_pc_o(),
         .ev_lds_txn_o(), .ev_sts_txn_o(), .ev_lds_replay_o(), .ev_sts_replay_o()
     );
 
@@ -88,6 +89,7 @@ module tb_lsu_x;
         @(negedge clk);
         send(2, 1, 0, 1);
         check(3, 0, 0, 0, 1);
+        if (gm_wid !== 0) $fatal(1, "wrong request tag");
         @(negedge clk);
         send(3, 0, 0, 0);
         check(7, 0, 1, 0);
@@ -95,7 +97,7 @@ module tb_lsu_x;
         bubble();
         gm_done = 1;
         check(15, 15, 1, 1);
-        if ({gm_wid, sm_wid, gm_rd, sm_rd, we} !== {2'd0, 2'd1, 5'd5, 5'd5, 1'b1})
+        if ({sm_wid, gm_rd, sm_rd, we} !== {2'd1, 5'd5, 5'd5, 1'b1})
             $fatal(1, "wrong completion tags");
         @(negedge clk);
         gm_done = 0;

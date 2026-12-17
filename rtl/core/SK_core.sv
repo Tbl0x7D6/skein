@@ -55,7 +55,7 @@ module SK_core #(
     input  logic [SMEM_W-1:0]                 smem_rd_addr_i,   // 字地址
     input  logic                              smem_rd_en_i,
     output logic [31:0]                       smem_rd_data_o,
-    // global memory：AXI4 主口（512-bit 行事务、单 outstanding；接 Vitis shell）
+    // global memory：AXI4 主口（512-bit 行事务、多读单写，接 Vitis shell）
     input  logic [63:0]                       gmem_base_i,     // 设备地址基址（SK_ctrl 写）
     output logic [63:0]                       m_axi_awaddr_o,
     output logic [7:0]                        m_axi_awlen_o,
@@ -89,7 +89,7 @@ module SK_core #(
     // 0x21 = 该 (warp, lane) 的谓词，0x22 = 架构 PC，0x23 = STATUS，0x24 = S4 阶段指令，
     // 0x25 = {done, 在跑}，0x26 = S4 阶段 PC，0x27 = 该 warp 的状态，
     // 0x29-0x2B = trap（出错停机时才有意义），
-    // 0x30-0x5F = 性能计数器（含 0x44-0x52 的指令分类，见 SK_perf）
+    // 0x30-0x67 = 性能计数器（含 0x44-0x52 的指令分类，见 SK_perf）
     input  logic [7:0]                        dbg_addr_i,
     input  logic [WARP_W-1:0]                 dbg_wid_i,
     input  logic [LANE_W-1:0]                 dbg_lane_i,
@@ -254,8 +254,9 @@ module SK_core #(
     logic [GPR_W-1:0]     sm_wb_addr, gm_wb_addr;
     logic [NUM_LANES-1:0] sm_wb_mask;
     // global 请求：coalescer <-> LSU
-    logic                 gm_req_start, gm_req_we, gm_done, gm_fault;
-    logic [NUM_LANES-1:0][31:0] gm_req_addr, gm_req_wdata;
+    logic [WARP_W-1:0]    gm_req_wid;
+    logic                 gm_req_start, gm_req_ready, gm_req_we, gm_done, gm_fault;
+    logic [NUM_LANES-1:0][31:0] gm_req_addr, gm_store_data;
     logic [NUM_LANES-1:0] gm_req_mask;
     logic [NUM_LANES-1:0] gm_wb_mask;
     logic [NUM_LANES-1:0][31:0] gm_wb_data;
@@ -615,7 +616,7 @@ module SK_core #(
         .sm_wb_wid_o   (sm_wb_wid),
         .sm_wb_addr_o  (sm_wb_addr),
         .sm_wb_stall_i (sm_wb_stall),
-        .gm_wb_wid_o   (gm_wb_wid),
+        .gm_wb_wid_i   (gm_wb_wid),
         .gm_wb_addr_o  (gm_wb_addr),
         .fault_o       (lsu_fault),
         .fault_code_o  (lsu_fault_code),
@@ -627,10 +628,12 @@ module SK_core #(
         .smem_we_o     (smem_we),
         .smem_addr_o   (smem_addr),
         .smem_wdata_o  (smem_wdata),
+        .gm_req_ready_i(gm_req_ready),
         .gm_req_start_o(gm_req_start),
+        .gm_req_wid_o  (gm_req_wid),
         .gm_req_we_o   (gm_req_we),
         .gm_req_addr_o (gm_req_addr),
-        .gm_req_wdata_o(gm_req_wdata),
+        .gm_store_data_o(gm_store_data),
         .gm_req_mask_o (gm_req_mask),
         .gm_done_i     (gm_done),
         .gm_fault_i    (gm_fault),
@@ -659,126 +662,132 @@ module SK_core #(
     );
 
     // --- global 访存：coalescer → L1 → AXI master ---
-    // coalescer 的下游（接 L1 上游）
+    localparam int META_W = WARP_W + 5*NUM_LANES;
+    localparam int MSHRS = (`SK_L1 != 0) ? `SK_L1_MSHRS : 1;
+    localparam int MISS_W = $clog2(MSHRS + 1);
     logic        c2l_valid, c2l_ready, c2l_we;
     logic [31:3] c2l_addr;
-    logic [2:0]  c2l_len;
-    logic [63:0] c2l_wdata;
+    logic [2:0]  c2l_len, c2l_beat;
+    logic [META_W-1:0] c2l_req_meta, c2l_rsp_meta;
+    logic [63:0] c2l_wdata, c2l_rdata;
     logic [7:0]  c2l_wstrb;
-    logic        c2l_wbeat_taken, c2l_rvalid, c2l_rlast, c2l_rready;
-    logic [63:0] c2l_rdata;
+    logic        c2l_wbeat_taken, c2l_rvalid, c2l_rready;
     logic        c2l_done, c2l_fault;
-    // L1 的下游（接 AXI master）
-    logic        l2a_valid, l2a_ready, l2a_we;
-    logic [31:0] l2a_addr;
-    logic [2:0]  l2a_len;
-    logic [63:0] l2a_wdata;
-    logic [7:0]  l2a_wstrb;
-    logic        l2a_wbeat_taken, l2a_rvalid, l2a_rlast, l2a_rready;
-    logic [63:0] l2a_rdata;
-    logic        l2a_done, l2a_fault;
-    logic        l1_flush_busy, l1_flush_done, l1_flush_fault;
-    logic        axi_busy, coalescer_busy;
-    logic        ev_axi_rd_txn, ev_axi_wr_txn, ev_axi_rd_beat, ev_axi_wr_beat;
-    logic        ev_l1_rd_hit, ev_l1_rd_miss, ev_l1_wr_hit, ev_l1_wr_miss, ev_l1_wb;
+    // L1 和 AXI master 之间按整行传输。
+    logic         l2a_valid, l2a_ready, l2a_we;
+    logic [31:6]  l2a_line;
+    logic [511:0] l2a_wdata, l2a_rdata;
+    logic [63:0]  l2a_wstrb;
+    logic         l2a_rvalid, l2a_rready, l2a_rfault, l2a_wdone, l2a_wfault;
+    logic         l1_flush_busy, l1_flush_done, l1_flush_fault;
+    logic         axi_busy, coalescer_busy, l1_busy;
+    logic         ev_axi_rd_txn, ev_axi_wr_txn;
+    logic         ev_l1_rd_hit, ev_l1_rd_miss, ev_l1_wr_hit, ev_l1_wr_miss, ev_l1_wb;
+    logic [MISS_W-1:0] mshr_used, axi_rd_pending;
+    logic         ev_mshr_full, ev_mshr_block, ev_set_block;
 
-    SK_coalescer #(.LANES(NUM_LANES)) u_coalescer (
-        .clk            (clk),
-        .aresetn        (aresetn),
-        .flush_i        (lsu_flush),
-        .req_start_i    (gm_req_start),
-        .req_we_i       (gm_req_we),
-        .req_mask_i     (gm_req_mask),
-        .req_addr_i     (gm_req_addr),
-        .req_wdata_i    (gm_req_wdata),
-        .dn_req_valid_o (c2l_valid),
-        .dn_req_ready_i (c2l_ready),
-        .dn_req_we_o    (c2l_we),
-        .dn_req_addr_o  (c2l_addr),
-        .dn_req_len_o   (c2l_len),
-        .dn_wdata_o     (c2l_wdata),
-        .dn_wstrb_o     (c2l_wstrb),
-        .dn_wbeat_taken_i(c2l_wbeat_taken),
+    SK_coalescer #(.LANES(NUM_LANES), .WARP_W(WARP_W)) u_coalescer (
+        .clk, .aresetn,
+        .flush_i         (lsu_flush),
+        .req_ready_o     (gm_req_ready),
+        .req_start_i     (gm_req_start),
+        .req_wid_i       (gm_req_wid),
+        .req_we_i        (gm_req_we),
+        .req_mask_i      (gm_req_mask),
+        .req_addr_i      (gm_req_addr),
+        .store_data_i    (gm_store_data),
+        .dn_req_valid_o  (c2l_valid),
+        .dn_req_ready_i  (c2l_ready),
+        .dn_req_we_o     (c2l_we),
+        .dn_req_addr_o   (c2l_addr),
+        .dn_req_len_o    (c2l_len),
+        .dn_req_meta_o   (c2l_req_meta),
+        .dn_rsp_meta_i   (c2l_rsp_meta),
+        .dn_rsp_beat_i   (c2l_beat),
+        .dn_wdata_o      (c2l_wdata),
+        .dn_wstrb_o      (c2l_wstrb),
         .dn_rbeat_valid_i(c2l_rvalid),
         .dn_rbeat_data_i (c2l_rdata),
-        .dn_rbeat_last_i (c2l_rlast),
         .dn_rbeat_ready_o(c2l_rready),
-        .dn_done_i      (c2l_done),
-        .dn_fault_i     (c2l_fault),
-        .wb_we_o        (gm_wb_mask),
-        .wb_data_o      (gm_wb_data),
-        .wb_stall_i     (gm_wb_stall),
-        .busy_o         (coalescer_busy),
-        .done_o         (gm_done),
-        .fault_o        (gm_fault)
+        .dn_done_i       (c2l_done),
+        .dn_fault_i      (c2l_fault),
+        .wb_wid_o        (gm_wb_wid),
+        .wb_we_o         (gm_wb_mask),
+        .wb_data_o       (gm_wb_data),
+        .wb_stall_i      (gm_wb_stall),
+        .busy_o          (coalescer_busy),
+        .done_o          (gm_done),
+        .fault_o         (gm_fault)
     );
 
-    SK_l1_cache #() u_l1 (
-        .clk             (clk),
-        .aresetn         (aresetn),
+    SK_l1_cache #(.META_W(META_W), .MSHRS(MSHRS)) u_l1 (
+        .clk, .aresetn,
         .clear_i         (start_pulse),
+        .abort_i         (lsu_flush),
         .flush_i         (l1_flush),
         .flush_busy_o    (l1_flush_busy),
         .flush_done_o    (l1_flush_done),
         .flush_fault_o   (l1_flush_fault),
+        .busy_o          (l1_busy),
         .up_valid_i      (c2l_valid),
         .up_ready_o      (c2l_ready),
         .up_we_i         (c2l_we),
         .up_addr_i       (c2l_addr),
         .up_len_i        (c2l_len),
+        .up_meta_i       (c2l_req_meta),
+        .up_meta_o       (c2l_rsp_meta),
+        .up_beat_o       (c2l_beat),
         .up_wdata_i      (c2l_wdata),
         .up_wstrb_i      (c2l_wstrb),
         .up_wbeat_taken_o(c2l_wbeat_taken),
         .up_rvalid_o     (c2l_rvalid),
         .up_rdata_o      (c2l_rdata),
-        .up_rlast_o      (c2l_rlast),
         .up_rready_i     (c2l_rready),
         .up_done_o       (c2l_done),
         .up_fault_o      (c2l_fault),
         .dn_valid_o      (l2a_valid),
         .dn_ready_i      (l2a_ready),
         .dn_we_o         (l2a_we),
-        .dn_addr_o       (l2a_addr),
-        .dn_len_o        (l2a_len),
+        .dn_line_o       (l2a_line),
         .dn_wdata_o      (l2a_wdata),
         .dn_wstrb_o      (l2a_wstrb),
-        .dn_wbeat_taken_i(l2a_wbeat_taken),
         .dn_rvalid_i     (l2a_rvalid),
         .dn_rdata_i      (l2a_rdata),
-        .dn_rlast_i      (l2a_rlast),
         .dn_rready_o     (l2a_rready),
-        .dn_done_i       (l2a_done),
-        .dn_fault_i      (l2a_fault),
+        .dn_rfault_i     (l2a_rfault),
+        .dn_wdone_i      (l2a_wdone),
+        .dn_wfault_i     (l2a_wfault),
         .ev_rd_hit_o     (ev_l1_rd_hit),
         .ev_rd_miss_o    (ev_l1_rd_miss),
         .ev_wr_hit_o     (ev_l1_wr_hit),
         .ev_wr_miss_o    (ev_l1_wr_miss),
-        .ev_wb_o         (ev_l1_wb)
+        .ev_wb_o         (ev_l1_wb),
+        .mshr_used_o     (mshr_used),
+        .ev_mshr_full_o  (ev_mshr_full),
+        .ev_mshr_block_o (ev_mshr_block),
+        .ev_set_block_o  (ev_set_block)
     );
 
-    SK_axi_master #() u_axi (
-        .clk             (clk),
-        .aresetn         (aresetn),
+    SK_axi_master #(.MSHRS(MSHRS)) u_axi (
+        .clk, .aresetn,
+        .abort_i         (lsu_flush),
         .base_i          (gmem_base_i),
         .req_valid_i     (l2a_valid),
         .req_ready_o     (l2a_ready),
         .req_we_i        (l2a_we),
-        .req_addr_i      (l2a_addr[31:3]),
-        .req_len_i       (l2a_len),
+        .req_line_i      (l2a_line),
         .wdata_i         (l2a_wdata),
         .wstrb_i         (l2a_wstrb),
-        .wbeat_taken_o   (l2a_wbeat_taken),
-        .rbeat_valid_o   (l2a_rvalid),
-        .rbeat_data_o    (l2a_rdata),
-        .rbeat_last_o    (l2a_rlast),
-        .rbeat_ready_i   (l2a_rready),
-        .done_o          (l2a_done),
-        .fault_o         (l2a_fault),
+        .rd_valid_o      (l2a_rvalid),
+        .rd_data_o       (l2a_rdata),
+        .rd_ready_i      (l2a_rready),
+        .rd_fault_o      (l2a_rfault),
+        .wr_done_o       (l2a_wdone),
+        .wr_fault_o      (l2a_wfault),
         .busy_o          (axi_busy),
+        .rd_pending_o    (axi_rd_pending),
         .ev_rd_txn_o     (ev_axi_rd_txn),
         .ev_wr_txn_o     (ev_axi_wr_txn),
-        .ev_rd_beat_o    (ev_axi_rd_beat),
-        .ev_wr_beat_o    (ev_axi_wr_beat),
         .m_axi_awaddr_o  (m_axi_awaddr_o),
         .m_axi_awlen_o   (m_axi_awlen_o),
         .m_axi_awsize_o  (m_axi_awsize_o),
@@ -872,7 +881,12 @@ module SK_core #(
     wire axi_resp_wait = (m_axi_rready_o && !m_axi_rvalid_i)
                       || (m_axi_bready_o && !m_axi_bvalid_i);
 
-    SK_perf #(.LANES(NUM_LANES)) u_perf (
+    // 0x3c/d 仍按 8 B 单位。L1 整行一次记 8，旁路只计合并器实际搬的 beat。
+    wire ev_axi_rd_beat = (`SK_L1 != 0) ? (l2a_rvalid && l2a_rready && !l2a_rfault && !lsu_flush)
+                                       : (c2l_rvalid && c2l_rready);
+    wire ev_axi_wr_beat = (`SK_L1 != 0) ? ev_axi_wr_txn : c2l_wbeat_taken;
+
+    SK_perf #(.LANES(NUM_LANES), .COUNT_W(MISS_W)) u_perf (
         .clk            (clk),
         .aresetn        (aresetn),
         .clear_i        (perf_clear_i),
@@ -899,6 +913,11 @@ module SK_core #(
         .axi_busy_i     (axi_busy),
         .axi_stall_i    (axi_stall),
         .axi_resp_wait_i(axi_resp_wait),
+        .axi_pending_i  (axi_rd_pending),
+        .mshr_used_i    (mshr_used),
+        .mshr_full_i    (ev_mshr_full),
+        .mshr_block_i   (ev_mshr_block),
+        .set_block_i    (ev_set_block),
         .l1_rd_hit_i    (ev_l1_rd_hit),
         .l1_rd_miss_i   (ev_l1_rd_miss),
         .l1_wr_hit_i    (ev_l1_wr_hit),
@@ -1102,9 +1121,8 @@ module SK_core #(
                     end
                 end
                 S_DRAIN: begin
-                    // 保留首错和 trap。合并器负责把已接受的这一组交接完，
-                    // 包括 L1 填充、替换和 AXI 分开的 AW/W/B，禁止跨 launch。
-                    if (!coalescer_busy && !axi_busy) state_q <= S_DONE;
+                    // 片上请求已取消。等所有已发出的 AR/R 和分开的 AW/W/B 返回。
+                    if (!coalescer_busy && !l1_busy && !axi_busy) state_q <= S_DONE;
                 end
                 default: state_q <= S_IDLE;
             endcase
@@ -1112,13 +1130,6 @@ module SK_core #(
     end
 
     assign l1_flush = (state_q == S_FLUSH) && !l1_flush_busy && !l1_flush_done;
-
-    // 下游按 8 B 编址。用完整地址接住 L1 输出，缩位前在仿真检查对齐。
-`ifndef SYNTHESIS
-    always_ff @(posedge clk) begin
-        if (aresetn && l2a_valid) assert (l2a_addr[2:0] == 3'b000);
-    end
-`endif
 
     // --- 调试扫描口（仿真用）---
     always_comb begin

@@ -39,16 +39,21 @@ def kernel_cases(directory, threads):
     """向量加用 BLOCK_DIM 跨步。混合访存需显式分配同一组 cache line。"""
     cases = {"vecadd_stream": HERE / "vecadd_stream/vecadd_stream.toml",
              "mixed": HERE.parent / "kernels/memory/mixed.toml"}
-    if threads == 16:
-        return cases
+    cases["vecadd_lines"] = cases["vecadd_stream"]
+    cases["vecadd_pad"] = cases["vecadd_stream"]
     for name, template in cases.items():
-        code = program_path(template).read_text()
+        if threads == 16 and name in ("vecadd_stream", "mixed"):
+            continue
+        source = program_path(template)
+        code = (source.with_name("lines.s") if name == "vecadd_lines" else source).read_text()
         if name == "mixed":
             code = mixed32(code)
         (directory / f"{name}.s").write_text(code)
         case = directory / f"{name}.toml"
         rest = template.read_text().split("block_dim = 16", 1)[1]
-        case.write_text(f'program = "{name}.s"\nwarpsz = 4\nnwarp = 8\nblock_dim = 32{rest}')
+        if name == "vecadd_pad":
+            rest = rest.replace("0x10000", "0x12000")  # 只挪 C，避开 B 的 64 个索引
+        case.write_text(f'program = "{name}.s"\nwarpsz = 4\nnwarp = {threads//4}\nblock_dim = {threads}{rest}')
         cases[name] = case
     return cases
 
@@ -108,12 +113,20 @@ def check_fields(perf, **expected):
 def check_work(name, state, threads):
     """核对 micro-kernel 和向量加的独立参考，返回实际工作的数量及单位。"""
     perf = state["perf"]
-    if name == "vecadd_stream":
+    if name in ("vecadd_stream", "vecadd_lines", "vecadd_pad"):
         (window,) = state["mem"]
         expected = [10*i + 3 for i in range(1024)]
-        if window != {"space": "gmem", "addr": 0x10000, "words": expected}:
+        addr = 0x12000 if name == "vecadd_pad" else 0x10000
+        if window != {"space": "gmem", "addr": addr, "words": expected}:
             raise ValueError("向量加的 1024 个结果与 CPU 参考不符")
-        check_fields(perf, axi_rd_txn=192, axi_wr_txn=64)
+        # 32 线程时相邻两行的 warp 可能跑散，B 和 C 同索引。每从 C 切回 B
+        # 多一次写回、一次读 B 和一次重新分配 C。独立缓存模型逐条检查实际顺序。
+        writes = perf["axi_wr_txn"] if name == "vecadd_stream" and threads == 32 else 64
+        if not 64 <= writes <= 256:
+            raise ValueError("向量加的写回次数超出每行 1 到 4 次的范围")
+        check_fields(perf, axi_rd_txn=64 + 2*writes, axi_wr_txn=writes,
+                     l1_rd_miss=64 + writes, l1_wr_miss=writes,
+                     l1_rd_hit=512 - 64 - writes, l1_wr_hit=256 - writes)
         return 1024, "output"
 
     def reg(index):
@@ -182,9 +195,16 @@ def measure(args, cases, matrices, delay, randomize=False):
             raise ValueError(f"{directory} 未读回 {args.threads} 个线程")
         p = state["perf"]
         try:
-            # tb_axi_mem 每笔写先接 AW 下一拍才接 W，R/B 按给定延迟返回。
-            check_fields(p, axi_stall=p["axi_wr_txn"],
-                         axi_resp_wait=delay*(p["axi_rd_txn"] + p["axi_wr_txn"]))
+            # AR 无背压，MSHR 比 AR 早一拍分配。R 可能等写口或更老的返回。
+            # 多笔请求的响应等待能重叠，不能用延迟乘事务数作为忙周期。
+            reads, writes = p["axi_rd_txn"], p["axi_wr_txn"]
+            check_fields(p, mshr_sum=p["axi_rd_sum"] + reads, axi_rd_beats=8*reads,
+                         axi_wr_beats=8*writes, l1_wb=writes)
+            if reads != p["l1_rd_miss"] + p["l1_wr_miss"]:
+                raise ValueError("AXI 读次数与分配的缺失数不符")
+            if (p["axi_rd_sum"] < reads*(delay + 1) or p["axi_stall"] < writes
+                    or not delay*writes <= p["axi_resp_wait"] <= delay*(reads + writes)):
+                raise ValueError("读在途总拍数、背压或等待时间与仿真延迟不符")
             if name in matrices:
                 variants.check(directory, state, randomize)
                 check_fields(p, axi_rd_txn=768, axi_wr_txn=256)
@@ -197,6 +217,9 @@ def measure(args, cases, matrices, delay, randomize=False):
             program=name, delay=delay, work=work, unit=unit,
             per_kcycle=round(work*1000 / p["cycles"], 3),
             ipc=round(p["retired"] / p["cycles"], 6),
+            rd_bytes_per_cycle=round(64*reads / p["cycles"], 5),
+            wr_bytes_per_cycle=round(64*writes / p["cycles"], 5),
+            rd_mean=round(p["axi_rd_sum"] / max(p["axi_rd_active"], 1), 4),
             gprs=register_count(case), words=(directory / f"{name}.bin").stat().st_size // 4,
             **{key: value for key, value in p.items() if key != "class"},
         ))
@@ -260,8 +283,10 @@ def main():
     directory = args.out / "programs"
     matrices = variants.write_cases(directory, threads=args.threads)
     kernels = kernel_cases(directory, args.threads)
-    cases = {"vecadd_stream": kernels["vecadd_stream"], **matrices,
-             **micro_cases(directory, args.threads), "mixed": kernels["mixed"]}
+    cases = {name: kernels[name] for name in ("vecadd_stream", "vecadd_pad", "vecadd_lines")}
+    cases.update(matrices)
+    cases.update(micro_cases(directory, args.threads))
+    cases["mixed"] = kernels["mixed"]
     random_cases = variants.write_cases(directory / "random", randomize=True, threads=args.threads)
     measure(args, random_cases, matrices, 20, randomize=True)
     rows = []

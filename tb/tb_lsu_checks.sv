@@ -11,7 +11,7 @@ module tb_lsu_checks #(
     input logic push_global, push_store,
     input logic [GPR_W-1:0] push_rd,
     input logic [NUM_LANES-1:0] x_mask,
-    input logic [WARP_W-1:0] idex_wid_q, exwb_wid_q, sm_wid, sm_wb_wid, gm_wb_wid,
+    input logic [WARP_W-1:0] idex_wid_q, exwb_wid_q, sm_wid, sm_wb_wid, gm_wb_wid, gm_req_wid,
     input logic [NUM_WARPS-1:0] warp_lsu_busy, warp_pend, lsu_done, rf_we,
     input logic [NUM_WARPS-1:0][NUM_LANES-1:0] rf_wlane,
     input logic [NUM_WARPS-1:0][GPR_W-1:0] rf_waddr,
@@ -23,7 +23,12 @@ module tb_lsu_checks #(
     input logic ev_lds_replay, ev_sts_replay,
     input logic gm_req_start, gm_done, gm_blocked,
     input logic commit_wr, commit_bar, commit_exit, bar_release,
-    input logic m_axi_rready_o, m_axi_rvalid_i
+    input logic m_axi_rready_o, m_axi_rvalid_i, m_axi_arvalid_o, m_axi_arready_i,
+    input logic c2l_valid, c2l_ready, c2l_we,
+    input logic [WARP_W-1:0] group_wid,
+    input logic [31:3] c2l_addr,
+    input logic [31:0] n_misses, n_reads,
+    input logic ev_set_block, ev_mshr_block
 );
     typedef logic [NUM_LANES-1:0] mask_t;
     typedef logic [WARP_W-1:0] wid_t;
@@ -80,8 +85,8 @@ module tb_lsu_checks #(
                 missing[idex_wid_q] <= push_store ? '0 : x_mask;
             end
             if (gm_req_start) begin
-                check_head(gm_wb_wid, 1'b1);
-                queued[gm_wb_wid] <= 1'b0;
+                check_head(gm_req_wid, 1'b1);
+                queued[gm_req_wid] <= 1'b0;
             end
             // 分开检查每个请求的首轮和续轮，即使两次计数错误在总数上抵消。
             assert (ev_lds_replay == (smem_valid && !smem_we && served[sm_wid]));
@@ -129,7 +134,7 @@ module tb_lsu_checks #(
         if ($value$plusargs("lsu_trace=%s", path)) begin
             fd = $fopen(path, "w");
             if (fd == 0) $fatal(1, "cannot open %s", path);
-            $fdisplay(fd, "cycle,push,sm_issue,sm_wb,sm_hold,gm_start,gm_wb,gm_hold,gm_done,commit,bar,release,done,r_wait");
+            $fdisplay(fd, "cycle,push,sm_issue,sm_wb,sm_hold,gm_start,gm_wb,gm_hold,gm_done,commit,bar,release,done,r_wait,group_wid,addr,store,ar,r,mshr,pending,set_block,mshr_block");
         end
     end
     final if (fd != 0) $fclose(fd);
@@ -139,13 +144,16 @@ module tb_lsu_checks #(
     endfunction
     always @(posedge clk) begin
         if (fd != 0 && run)
-            $fdisplay(fd, "%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d", cycle,
+            $fdisplay(fd, "%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d", cycle,
                 event_wid(lsu_push, idex_wid_q), event_wid(smem_valid, sm_wid),
                 event_wid(|sm_wb_mask, sm_wb_wid), event_wid(sm_read && sm_wb_stall, sm_wb_wid),
-                event_wid(gm_req_start, gm_wb_wid), event_wid(|gm_wb_mask, gm_wb_wid),
+                event_wid(gm_req_start, gm_req_wid), event_wid(|gm_wb_mask, gm_wb_wid),
                 event_wid(gm_blocked, gm_wb_wid), event_wid(gm_done, gm_wb_wid),
                 event_wid(commit_wr, exwb_wid_q), event_wid(commit_bar, exwb_wid_q),
-                bar_release, lsu_done, m_axi_rready_o && !m_axi_rvalid_i);
+                bar_release, lsu_done, m_axi_rready_o && !m_axi_rvalid_i,
+                event_wid(c2l_valid && c2l_ready, group_wid), {c2l_addr, 3'b0}, c2l_we,
+                m_axi_arvalid_o && m_axi_arready_i, m_axi_rvalid_i && m_axi_rready_o,
+                n_misses, n_reads, ev_set_block, ev_mshr_block);
     end
 endmodule
 
@@ -155,5 +163,7 @@ bind SK_core tb_lsu_checks #(
     .run(u_perf.run_i), .push_global(idex_ctrl_q.mem_global),
     .push_store(idex_ctrl_q.op == SK_pkg::SK_OP_STORE), .push_rd(idex_ctrl_q.rd[GPR_W-1:0]),
     .sm_wid(u_lsu.sm_wid), .sm_last(u_lsu.sm_last), .sm_read(u_lsu.read_q),
+    .group_wid(c2l_req_meta[META_W-1 -: WARP_W]),
+    .n_misses(32'(mshr_used)), .n_reads(32'(axi_rd_pending)),
     .gm_blocked(c2l_rvalid && !c2l_rready), .*
 );

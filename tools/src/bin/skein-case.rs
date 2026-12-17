@@ -113,6 +113,14 @@ struct Perf {
     axi_busy: u64,
     axi_stall: u64,
     axi_resp_wait: u64,
+    axi_rd_sum: u64,
+    axi_rd_peak: u64,
+    axi_rd_active: u64,
+    mshr_sum: u64,
+    mshr_peak: u64,
+    mshr_full: u64,
+    mshr_block: u64,
+    l1_set_block: u64,
     l1_rd_hit: u64,
     l1_rd_miss: u64,
     l1_wr_hit: u64,
@@ -140,15 +148,37 @@ impl Perf {
         if self.replay != self.replay_dep + self.replay_slot + self.replay_fence {
             problems.push("重发原因之和不等于 replay".into());
         }
-        if self.axi_stall + self.axi_resp_wait > self.axi_busy
+        // 可能一边等 R 一边被 AR 反压，这两项可以重叠。
+        if self.axi_stall.max(self.axi_resp_wait) > self.axi_busy
             || self.axi_busy > self.cycles
             || self.lsu_busy > self.cycles
         {
             problems.push("总线握手等待超过忙周期，或忙周期超过核内周期".into());
         }
+        if self.axi_rd_active > self.axi_busy
+            || self.axi_rd_sum < self.axi_rd_active.max(self.axi_rd_txn)
+            || self.axi_rd_sum > self.axi_rd_active * self.axi_rd_peak
+            || self.axi_rd_peak > self.axi_rd_txn
+            || (self.axi_rd_txn == 0) != (self.axi_rd_active == 0)
+            || self.mshr_block > self.mshr_full
+            || self.mshr_full > self.mshr_sum
+            || self.mshr_peak > self.mshr_sum
+            || self.mshr_sum > self.cycles * self.mshr_peak
+            || self.l1_set_block > self.cycles
+        {
+            problems.push("AXI 在途读、MSHR 占用或阻塞计数不一致".into());
+        }
         // 异常会丢弃在途指令，只验证硬件内部的计数关系。
         if machine.status != Status::Ok {
             return;
+        }
+        if (self.l1_rd_miss != 0 || self.l1_wr_miss != 0 || self.mshr_peak != 0)
+            && (self.mshr_peak < self.axi_rd_peak
+                || self.mshr_sum < self.axi_rd_sum + self.axi_rd_txn
+                || self.l1_rd_miss + self.l1_wr_miss != self.axi_rd_txn
+                || self.l1_wb != self.axi_wr_txn)
+        {
+            problems.push("L1 的缺失、写回与 AXI 事务不一致".into());
         }
         let w = &machine.work;
         for (name, actual, expected) in [
@@ -187,7 +217,8 @@ impl Perf {
              lsu_busy={} lds={} sts={} lds_replay={} sts_replay={}\n    \
              l1(rd hit/miss)={}/{} wr={}/{} wb={}\n    \
              axi(rd/wr txn)={}/{} beats={}/{} core_bytes={} bus_bytes={} \
-             axi_busy={} axi_stall={} axi_resp_wait={}",
+             axi_busy={} axi_stall={} axi_resp_wait={}\n    \
+             axi_rd(sum/peak/active)={}/{}/{} mshr(sum/peak/full/block)={}/{}/{}/{} set_block={}",
             self.cycles,
             self.issued,
             self.retired,
@@ -223,6 +254,14 @@ impl Perf {
             self.axi_busy,
             self.axi_stall,
             self.axi_resp_wait,
+            self.axi_rd_sum,
+            self.axi_rd_peak,
+            self.axi_rd_active,
+            self.mshr_sum,
+            self.mshr_peak,
+            self.mshr_full,
+            self.mshr_block,
+            self.l1_set_block,
         )
     }
 

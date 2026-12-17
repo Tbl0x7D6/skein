@@ -61,6 +61,9 @@ def check_overlap(tb, out):
                 and bars.keys() == {0, 1} and global_done[0] < bars[0] < release[0]
                 and done[-1] < bars[1] < release[0], f"delay={latency} BAR 未等到两路排空")
         if latency == 20:
+            require(all(rows[t]["r_wait"] for t in done[:2]) and done[-1] < global_done[0],
+                    "20 拍等待窗口应覆盖前两次 LDS，第三次也要早于全局读完成")
+        if latency == 80:
             require(all(rows[t]["r_wait"] for t in done) and bars[1] < global_done[0],
                     "W0 等 R 时 W1 应完成三次共享读并先到达屏障")
             print(f"W0 等 R 时 W1 在第 {done} 拍完成 LDS，屏障在第 {release[0]} 拍释放")
@@ -96,10 +99,18 @@ def check_streams(tb, out, bench):
     shared = [r for r in rows if r["sm_wb"] >= 0]
     hidden = sum(r["r_wait"] for r in shared)
     starts = [r["cycle"] for r in rows if r["gm_start"] >= 0]
-    # 单笔 global 还在服务时不能再启动，完成后已有积压就不应留空拍。
+    # 只按同 warp 检查单槽约束。不同 warp 应在等 R 时就能启动。
     ends = [r["cycle"] for r in rows if r["gm_done"] >= 0]
     require(len(shared) == len(starts) == len(ends) == 400 and hidden > 0, "混合程序未重叠执行")
-    require(all(b == a + 1 for a, b in zip(ends, starts[1:])), "连续 global 之间有空拍")
+    for wid in (0, 2):
+        issue = [r["cycle"] for r in rows if r["gm_start"] == wid]
+        done = [r["cycle"] for r in rows if r["gm_done"] == wid]
+        require(len(issue) == len(done) == 200 and
+                all(a < b for a, b in zip(issue, done)) and
+                all(a < b for a, b in zip(done, issue[1:])), f"W{wid} 的全局请求槽过早复用")
+    # W0、W2 相距 16 KiB，第一对请求索引相同。下游须等，合并器已能接下一条。
+    require(starts[1] < ends[0] and data["perf"]["l1_set_block"] > 0,
+            "混合程序未覆盖同索引的在途请求")
     print(f"mixed 共 {data['perf']['cycles']} 拍，等 R 时完成 {hidden}/400 次共享读，"
           f"global 平均启动间隔 {(starts[-1] - starts[0]) / (len(starts) - 1):.2f} 拍")
 

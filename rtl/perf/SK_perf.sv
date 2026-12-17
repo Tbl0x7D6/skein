@@ -2,8 +2,11 @@
 //! 每次 launch 清一次。周期按调度器看到的状态互斥分类，访存和译码事件可与它们重叠。
 //! 例如 S3 重发的那一拍，S1 仍可能给另一条 warp 发射新指令。
 
+`include "SK_config.vh"
+
 module SK_perf #(
-    parameter int LANES = 4
+    parameter int LANES = 4,
+    parameter int COUNT_W = 3
 ) (
     input  logic        clk,
     input  logic        aresetn,
@@ -32,6 +35,11 @@ module SK_perf #(
     input  logic        axi_busy_i,
     input  logic        axi_stall_i,
     input  logic        axi_resp_wait_i,
+    input  logic [COUNT_W-1:0] axi_pending_i,
+    input  logic [COUNT_W-1:0] mshr_used_i,
+    input  logic        mshr_full_i,
+    input  logic        mshr_block_i,
+    input  logic        set_block_i,
     input  logic        l1_rd_hit_i,
     input  logic        l1_rd_miss_i,
     input  logic        l1_wr_hit_i,
@@ -45,7 +53,7 @@ module SK_perf #(
 );
 
     // 直接用完整的扫描地址作下标，0x44..0x52 保持原来的 15 个指令分类。
-    localparam int FIRST = 'h30, CLASS_BASE = 'h44, LAST = 'h5f;
+    localparam int FIRST = 'h30, CLASS_BASE = 'h44, LAST = 'h67;
     localparam int ACTIVE_LANES = 'h53, FMA_LANES = 'h5f;
     logic [31:0] cnt_q [FIRST:LAST];
     logic [LAST:FIRST] inc;
@@ -90,6 +98,15 @@ module SK_perf #(
         inc['h5d] = replay_i && !hazard_i &&  mem_i;
         inc['h5e] = replay_i && !hazard_i && !mem_i;  // BAR / EXIT
         inc[FMA_LANES] = retired_i && fma_i;
+        // 每拍采样握手前的占用。AR 到 R 的 N 拍等待对积分恰好贡献 N。
+        inc['h60] = 1'b1;                // axi_rd_sum
+        inc['h61] = 1'b1;                // axi_rd_peak
+        inc['h62] = (axi_pending_i != '0);
+        inc['h63] = 1'b1;                // mshr_sum
+        inc['h64] = 1'b1;                // mshr_peak
+        inc['h65] = mshr_full_i;
+        inc['h66] = mshr_block_i;
+        inc['h67] = set_block_i;
     end
 
     always_ff @(posedge clk) begin
@@ -97,8 +114,15 @@ module SK_perf #(
             if (!aresetn || clear_i) begin
                 cnt_q[i] <= '0;
             end else if ((run_i || flush_i || drain_i) && inc[i]) begin
-                cnt_q[i] <= cnt_q[i] + ((i == ACTIVE_LANES || i == FMA_LANES)
-                                       ? 32'(lanes_i) : 32'd1);
+                case (i)
+                    ACTIVE_LANES, FMA_LANES: cnt_q[i] <= cnt_q[i] + 32'(lanes_i);
+                    'h3c, 'h3d: cnt_q[i] <= cnt_q[i] + ((`SK_L1 != 0) ? 32'd8 : 32'd1);
+                    'h60: cnt_q[i] <= cnt_q[i] + 32'(axi_pending_i);
+                    'h61: if (32'(axi_pending_i) > cnt_q[i]) cnt_q[i] <= 32'(axi_pending_i);
+                    'h63: cnt_q[i] <= cnt_q[i] + 32'(mshr_used_i);
+                    'h64: if (32'(mshr_used_i) > cnt_q[i]) cnt_q[i] <= 32'(mshr_used_i);
+                    default: cnt_q[i] <= cnt_q[i] + 32'd1;
+                endcase
             end
         end
     end

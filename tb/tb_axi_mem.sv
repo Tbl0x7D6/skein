@@ -1,4 +1,4 @@
-//! 仿真用 AXI4 从机 + 内存模型：64-bit 数据、INCR 突发、单 outstanding。
+//! 仿真用 AXI4 从机 + 内存模型：单拍行读可并发，按 AR 顺序返回。写一次一笔。
 //!
 //! 延迟可配（`rd_lat_i` / `wr_lat_i` 拍）。内存比架构容量多留 64 B：合并器/ L1 的
 //! line 填充可能越过容量上界读一点填充数据，真正的越界由核里的预检查报错
@@ -60,8 +60,7 @@ module tb_axi_mem #(
 
     logic [7:0] mem [BYTES];
 
-    logic [ADDR_W-1:0] rd_stride, wr_stride;
-    assign rd_stride = ADDR_W'(1) << s_arsize_i;
+    logic [ADDR_W-1:0] wr_stride;
     assign wr_stride = ADDR_W'(1) << s_awsize_i;
 
     // --- 主机口：组合读、整字写 ---
@@ -83,65 +82,51 @@ module tb_axi_mem #(
         end
     end
 
-    // --- 读通道 ---
-    typedef enum logic [1:0] {RD_IDLE, RD_WAIT, RD_BEAT} rd_state_e;
-    rd_state_e         rd_q;
-    logic [ADDR_W-1:0] rd_addr_q;
-    logic [7:0]        rd_len_q;
-    logic [7:0]        rd_beat_q;
-    logic [7:0]        rd_wait_q;
+    // --- 读通道。AR 握手时保存数据和延迟，所有条目同时倒计时。
+    // 即使后续地址改变或 R 遭到背压，队首数据也不能改变。
+    localparam int READS = 8;
+    localparam int PTR_W = $clog2(READS);
+    logic [PTR_W:0] used_q;
+    logic [PTR_W-1:0] head_q, tail_q;
+    logic [7:0] wait_q [READS];
+    logic [DATA_W-1:0] data_q [READS];
+    logic error_q [READS];
 
-    assign s_arready_o = (rd_q == RD_IDLE);
+    wire [ADDR_W-1:0] rd_off = s_araddr_i - addr_base_i;
+    wire rd_ok = (s_araddr_i >= addr_base_i) && (rd_off <= ADDR_W'(BYTES - STRB_W))
+              && (s_arburst_i == AXI_INCR) && (s_arsize_i == 3'($clog2(STRB_W)));
+    wire take_ar = s_arvalid_i && s_arready_o;
+    wire take_r = s_rvalid_o && s_rready_i;
+
+    assign s_arready_o = (used_q != (PTR_W+1)'(READS));
+    assign s_rvalid_o  = (used_q != '0) && (wait_q[head_q] == 0);
+    assign s_rlast_o   = s_rvalid_o;
+    assign s_rdata_o   = data_q[head_q];
+    assign s_rresp_o   = error_q[head_q] ? 2'b10 : 2'b00;
 
     always_ff @(posedge clk) begin
         if (!aresetn) begin
-            rd_q     <= RD_IDLE;
-            rd_wait_q <= '0;
-            rd_beat_q <= '0;
+            head_q <= '0;
+            tail_q <= '0;
+            used_q <= '0;
         end else begin
-            unique case (rd_q)
-                RD_IDLE: begin
-                    if (s_arvalid_i) begin
-                        rd_addr_q <= s_araddr_i;
-                        rd_len_q  <= s_arlen_i;
-                        rd_beat_q <= '0;
-                        rd_wait_q <= rd_lat_i;
-                        rd_q      <= (rd_lat_i == '0) ? RD_BEAT : RD_WAIT;
-                    end
-                end
-                RD_WAIT: begin
-                    if (rd_wait_q <= 8'd1) rd_q <= RD_BEAT;
-                    else                   rd_wait_q <= rd_wait_q - 8'd1;
-                end
-                RD_BEAT: begin
-                    if (s_rvalid_o && s_rready_i) begin
-                        if (rd_beat_q == rd_len_q) rd_q <= RD_IDLE;
-                        else                       rd_beat_q <= rd_beat_q + 8'd1;
-                    end
-                end
-                default: rd_q <= RD_IDLE;
-            endcase
-        end
-    end
-
-    logic [ADDR_W-1:0] rd_beat_addr;
-    logic [ADDR_W-1:0] rd_off;
-    logic              rd_in_range;
-
-    assign rd_beat_addr = rd_addr_q + ADDR_W'(rd_beat_q) * rd_stride;
-    assign rd_off        = rd_beat_addr - addr_base_i;
-    assign rd_in_range  = (rd_beat_addr >= addr_base_i) &&
-                          ((rd_off + ADDR_W'(STRB_W)) <= ADDR_W'(BYTES));
-
-    always_comb begin
-        s_rvalid_o = (rd_q == RD_BEAT);
-        s_rlast_o  = (rd_q == RD_BEAT) && (rd_beat_q == rd_len_q);
-        s_rresp_o  = (rd_in_range && (s_arburst_i == AXI_INCR)) ? 2'b00 : 2'b10;  // DECERR
-        s_rdata_o  = '0;
-        if (rd_in_range) begin
-            for (int b = 0; b < STRB_W; b++) begin
-                s_rdata_o[b*8 +: 8] = mem[rd_off[IDX_W-1:0] + IDX_W'(b)];
+            for (int i = 0; i < READS; i++) begin
+                if (wait_q[i] != 0) wait_q[i] <= wait_q[i] - 8'd1;
             end
+            if (take_ar) begin
+                assert (s_arlen_i == 0) else $fatal(1, "expected single-beat AR");
+                tail_q <= tail_q + 1'b1;
+                wait_q[tail_q] <= rd_lat_i;
+                error_q[tail_q] <= !rd_ok;
+                for (int b = 0; b < STRB_W; b++)
+                    data_q[tail_q][8*b +: 8] <= rd_ok ? mem[rd_off[IDX_W-1:0] + IDX_W'(b)] : '0;
+            end
+            if (take_r) head_q <= head_q + 1'b1;
+            unique case ({take_ar, take_r})
+                2'b10: used_q <= used_q + 1'b1;
+                2'b01: used_q <= used_q - 1'b1;
+                default: ;
+            endcase
         end
     end
 

@@ -1,8 +1,9 @@
 // 用真实 SK_top 端口跨 launch 测试。常规 case 每次重建模型，无法覆盖未排空的响应。
-// 这里只模拟单笔、64 B 的 AXI 行事务，AW / W 可按任意顺序到达，错误数据故意非零。
+// 多笔 64 B 单拍读按 AR 顺序返回，AW / W 可按任意顺序到达，错误数据故意非零。
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -15,7 +16,7 @@ namespace {
 using Word = uint32_t;
 constexpr Word CTRL = 0, GRID = 0x10, BLOCK = 0x14, PTR_A = 0x18;
 constexpr Word IMEM_ADDR = 0x38, IMEM_DATA = 0x3c, IMEM_WE = 0x40, STATUS = 0x44;
-constexpr Word DBG_ADDR = 0x4c, DBG_DATA = 0x54;
+constexpr Word DBG_ADDR = 0x4c, DBG_SEL = 0x50, DBG_DATA = 0x54;
 constexpr Word OK = 0, BAD_INSN = 1, UNALIGNED = 2, SMEM_OOB = 3, GMEM_OOB = 4;
 constexpr Word PC_OOB = 6, BAD_LAUNCH = 7;
 constexpr Word EXIT = 0x0400003a, BAR = 0x0200003a, NOP = 0x3a, BAD = 0x3b;
@@ -23,6 +24,12 @@ constexpr Word LOAD = 0x62, LOAD64 = 0x04000062;  // LDG r1,[r0] / [r0+64]
 constexpr Word STORE = 0x63, SET42 = 0x02a00050;  // STG [r0],r1 / ADDI r1,r0,42
 constexpr Word BASE16K = 0x004000d6;             // LUM r3,4
 constexpr Word EVICT = 0x1862, STORE_LAST = 0xfc001863;  // LDG [r3] / STG [r3-64]
+
+// RI 操作数位置与 SK_decode 对应。多 warp 的测试都按 4×4 编码。
+constexpr Word ri(Word op, Word rd, Word ra, Word imm = 0) {
+    return (imm << 20) | (ra << 11) | (rd << 6) | op;
+}
+constexpr Word WID = ri(0x39, 1, 2), LINE = ri(0x13, 2, 1, 6), LD3 = ri(0x22, 3, 2);
 
 void check(bool ok, const std::string& msg) {
     if (!ok) throw std::runtime_error(msg);
@@ -36,22 +43,34 @@ struct Memory {
     std::vector<Word> words = std::vector<Word>((1 << 20) / 4);
     std::array<Word, 16> write_data{};
     uint64_t strb = 0;
-    unsigned reads = 0, writes = 0, read_wait = 0, write_wait = 0;
+    struct Read {
+        std::array<Word, 16> data;
+        unsigned wait;
+        bool error, last;
+    };
+    std::deque<Read> pending;
+    unsigned reads = 0, writes = 0, write_wait = 0;
+    unsigned peak = 0, active = 0, sum = 0, held = 0, ar_with_r = 0;
+    unsigned fail_at = 0, no_last_at = 0;
+    bool burst_return = false; // 只延迟第一笔，后续 R 连续到达
     unsigned rd_delay = 2, wr_delay = 2, ar_stall = 0, aw_stall = 0, w_stall = 0;
-    bool pending_r = false, have_aw = false, have_w = false;
+    bool have_aw = false, have_w = false;
     bool fail_r = false, fail_b = false;
-    size_t rd = 0, wr = 0;
+    size_t wr = 0;
 
-    bool busy() const { return pending_r || have_aw || have_w; }
+    bool busy() const { return !pending.empty() || have_aw || have_w; }
 
     void drive(VSK_top& d) const {
-        d.m_axi_arready = !pending_r && !ar_stall;
+        d.m_axi_arready = pending.size() < 8 && !ar_stall;
         d.m_axi_awready = !have_aw && !aw_stall;
         d.m_axi_wready = !have_w && !w_stall;
-        d.m_axi_rvalid = pending_r && !read_wait;
-        d.m_axi_rlast = 1;
-        d.m_axi_rresp = fail_r ? 2 : 0;
-        for (unsigned i = 0; i < 16; i++) d.m_axi_rdata[i] = words[rd + i];
+        d.m_axi_rvalid = !pending.empty() && !pending.front().wait;
+        if (d.m_axi_rvalid) {
+            const Read& r = pending.front();
+            d.m_axi_rlast = r.last;
+            d.m_axi_rresp = r.error ? 2 : 0;
+            std::copy(r.data.begin(), r.data.end(), &d.m_axi_rdata[0]);
+        }
         d.m_axi_bvalid = have_aw && have_w && !write_wait;
         d.m_axi_bresp = fail_b ? 2 : 0;
     }
@@ -64,18 +83,25 @@ struct Memory {
 
     // 只读取上升沿前的端口值。分别记录 AW、W，收到 B 之前不接受下一笔。
     void sample(const VSK_top& d) {
-        if (read_wait) --read_wait;
+        sum += pending.size();
+        if (!pending.empty()) ++active;
+        for (auto& read : pending) if (read.wait) --read.wait;
+        if (d.m_axi_rvalid && !d.m_axi_rready) ++held;
+        if (d.m_axi_rvalid && d.m_axi_rready) pending.pop_front();
         if (write_wait) --write_wait;
         if (d.m_axi_arvalid && ar_stall) --ar_stall;
         if (d.m_axi_awvalid && aw_stall) --aw_stall;
         if (d.m_axi_wvalid && w_stall) --w_stall;
         if (d.m_axi_arvalid && d.m_axi_arready) {
-            rd = line(d.m_axi_araddr, d.m_axi_arsize, d.m_axi_arlen);
-            pending_r = true;
-            read_wait = rd_delay;
+            if (d.m_axi_rvalid && d.m_axi_rready) ++ar_with_r;
+            auto rd = line(d.m_axi_araddr, d.m_axi_arsize, d.m_axi_arlen);
             ++reads;
+            Read r{{}, (burst_return && reads > 1) ? 0 : rd_delay,
+                   fail_r || reads == fail_at, reads != no_last_at};
+            std::copy_n(words.begin() + rd, 16, r.data.begin());
+            pending.push_back(r);
+            peak = std::max(peak, unsigned(pending.size()));
         }
-        if (d.m_axi_rvalid && d.m_axi_rready) pending_r = false;
         if (d.m_axi_awvalid && d.m_axi_awready) {
             wr = line(d.m_axi_awaddr, d.m_axi_awsize, d.m_axi_awlen);
             have_aw = true;
@@ -179,6 +205,11 @@ struct Bench {
         return read(DBG_DATA);
     }
 
+    Word reg(Word w, Word lane, Word index) {
+        write(DBG_SEL, w * 4 + lane);
+        return debug(index);
+    }
+
     void load(const std::vector<Word>& code) {
         for (unsigned pc = 0; pc < code.size(); ++pc) {
             write(IMEM_ADDR, pc);
@@ -209,7 +240,8 @@ int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     if (argc < 2) return 2;
     std::string mode = argv[1];
-    bool cached = mode == "full";
+    bool cached = mode != "base" && mode != "coal";
+    unsigned depth = mode.rfind("mshr", 0) == 0 ? std::stoul(mode.substr(4)) : 4;
     Verilated::traceEverOn(argc > 2);
     Bench b;
     if (argc > 2) {
@@ -379,15 +411,17 @@ int main(int argc, char** argv) {
             const Word stall = 7 + 11, response = 3 * reads + 5 * writes;
             expect(b.debug(0x5a), stall, "axi_stall");
             expect(b.debug(0x5b), response, "axi_resp_wait");
-            // 每笔另有地址、响应和内部完成各一拍，加上 64 位拆包或组包。
-            const Word beats = (cached ? 8 : 1) * (reads + writes);
-            expect(b.debug(0x3e), (reads + writes) * 3 + beats + stall + response, "axi_busy");
+            // 单 warp 没有重叠。AR/R 各一拍，AW+W/B/内部完成各一拍。
+            expect(b.debug(0x3e), reads * 2 + writes * 3 + stall + response, "axi_busy");
+            expect(b.debug(0x3c), (cached ? 8 : 1) * reads, "读 8 B 单位");
+            expect(b.debug(0x3d), (cached ? 8 : 1) * writes, "写 8 B 单位");
+            expect(b.debug(0x60), (3 + 1) * reads, "从 AR 到 R 的在途积分");
             expect(b.debug(0x5c), 1, "replay_dep");
             expect(b.debug(0x5d), 1, "replay_slot");
             expect(b.debug(0x5e), 1, "replay_fence");
             expect(b.debug(0x31), 7, "4 条退休指令 + 3 次重发");
             expect(b.debug(0x53), 16, "重发不计活跃 lane");
-            expect(b.debug(0x58), cached ? 258 + 2 + 8 + 3 + 11 + 5 : 2, "单脏行结束写回");
+            expect(b.debug(0x58), cached ? 258 + 1 + 3 + 11 + 5 : 2, "单脏行结束写回");
         });
     }
     test("短镜像不能执行旧镜像的尾部", [&] {
@@ -473,6 +507,174 @@ int main(int argc, char** argv) {
             expect(mem.words[0], 42, "写回内容");
             b.run({LOAD, EXIT});
             expect(b.debug(1), 42, "重启读回");
+        });
+    }
+    if (cached) {
+        auto check_bus = [&] {
+            expect(b.debug(0x60), mem.sum, "总线读在途积分");
+            expect(b.debug(0x61), mem.peak, "总线读峰值");
+            expect(b.debug(0x62), mem.active, "至少一笔读在途的周期");
+            expect(b.debug(0x64), depth, "MSHR 峰值");
+            check(b.debug(0x65) > 0, "缺失队列没有填满");
+        };
+        auto restart = [&] {
+            check(!mem.busy(), "旧 launch 仍占用总线");
+            mem.fail_r = mem.fail_b = false;
+            mem.ar_stall = 0;
+            mem.rd_delay = 2;
+            mem.words[16] = 88;
+            b.write(BLOCK, 4);
+            b.run({LOAD64, EXIT});
+            expect(b.reg(0, 0, 1), 88, "异常重启后的 r1");
+            expect(b.debug(0x29), 0, "清除 trap");
+            expect(b.debug(0x60), 3, "读积分没有清零");
+            expect(b.debug(0x61), 1, "读峰值没有清零");
+            expect(b.debug(0x64), 1, "缺失峰值没有清零");
+        };
+        test("同拍接受下一笔 AR 和上一笔 R", [&] {
+            b.write(BLOCK, 16);
+            mem.rd_delay = 2;  // 首笔 R 在 AR 后第三拍到，恰逢下一条独立行
+            for (Word w = 0; w < 4; w++) mem.words[16*w] = 190 + w;
+            b.run({WID, LINE, LD3, EXIT});
+            expect(mem.ar_with_r, depth == 1 ? 0 : 3, "同拍 AR/R 对数");
+            expect(mem.reads, 4, "读次数");
+            expect(mem.peak, 1, "同拍出入不会增加总线在途数");
+            expect(b.debug(0x60), 12, "在途积分");
+            expect(b.debug(0x61), 1, "AXI 峰值");
+            expect(b.debug(0x64), depth == 1 ? 1 : 2, "内部地址提前占据一项");
+            for (Word w = 0; w < 4; w++)
+                expect(b.reg(w, 0, 3), 190 + w, "重叠握手的返回顺序");
+        });
+        test("四条独立行 / 连续 R 背压和 RAW", [&] {
+            b.write(BLOCK, 16);
+            mem.rd_delay = 80;
+            mem.burst_return = true;
+            for (Word w = 0; w < 4; w++) mem.words[16*w] = 100 + w;
+            b.run({WID, LINE, LD3, ri(0x10, 4, 3, 1), BAR, EXIT});
+            expect(mem.reads, 4, "独立读次数");
+            expect(mem.peak, depth, "实际未收 R 的请求数");
+            if (depth > 1) check(mem.held != 0, "连续 R 没有形成反压");
+            check_bus();
+            expect(b.debug(0x5a), mem.held, "R 背压拍数");
+            expect(b.debug(0x66) != 0, depth < 4, "队列满是否真的挡住下一次缺失");
+            for (Word w = 0; w < 4; w++)
+                for (Word l = 0; l < 4; l++)
+                    expect(b.reg(w, l, 4), 101 + w, "读依赖或响应标签错误");
+        });
+        test("四条独立写分配 / 部分行与结束写回", [&] {
+            b.write(BLOCK, 16);
+            mem.rd_delay = 60;
+            mem.wr_delay = 19;
+            mem.aw_stall = 9;
+            std::fill_n(mem.words.begin(), 64, 0x5555);
+            b.run({WID, LINE, ri(0x10, 3, 1, 42), ri(0x23, 3, 2), EXIT});
+            expect(mem.peak, depth, "写分配的读峰值");
+            check_bus();
+            expect(mem.reads, 4, "四笔写分配");
+            expect(mem.writes, 4, "四笔脏行写回");
+            for (Word i = 0; i < 64; i++)
+                expect(mem.words[i], i % 16 == 0 ? 42 + i/16 : 0x5555, "未写字被破坏");
+        });
+        test("命中越过较老的缺失", [&] {
+            // 预热地址 128。BAR 后 W0 读 64 缺失，W1 读 128 能先写回。
+            b.write(BLOCK, 8);
+            mem.rd_delay = 200;
+            mem.words[16] = 21;
+            mem.words[32] = 45;
+            b.start({ri(0x22, 5, 0, 128), BAR, WID, LINE, ri(0x22, 3, 2, 64), BAR, EXIT});
+            while (mem.reads < 2) b.tick();
+            for (unsigned i = 0; i < 30; ++i) b.tick();
+            expect(b.reg(1, 0, 3), 45, "命中未提前返回");
+            expect(b.reg(0, 0, 3), 0, "缺失过早写回");
+            check(mem.busy(), "本应仍在等 W0");
+            b.finish(OK);
+            expect(b.reg(0, 0, 3), 21, "缺失数据");
+            expect(mem.reads, 2, "多余的填充");
+            expect(b.debug(0x34), 2, "屏障次数");
+        });
+        for (bool alias : {false, true}) {
+            test(alias ? "同一索引四个不同脏行" : "四个 warp 修改同一行的不同字", [&] {
+                b.write(BLOCK, 16);
+                mem.rd_delay = 43;
+                mem.wr_delay = 27;
+                unsigned shift = alias ? 14 : 2;
+                b.run({WID, ri(0x13, 2, 1, shift), ri(0x10, 3, 1, 42), ri(0x23, 3, 2),
+                       BAR, ri(0x22, 4, 2), EXIT});
+                for (Word w = 0; w < 4; w++) {
+                    expect(mem.words[(w << shift)/4], 42 + w, "同索引写回");
+                    expect(b.reg(w, 0, 4), 42 + w, "同索引读回");
+                }
+                expect(mem.peak, 1, "重复填充同索引");
+                check(b.debug(0x67) > 0, "没有看到索引冲突");
+                if (!alias) expect(mem.reads, 1, "同一行只应有一次写分配");
+                expect(mem.writes, alias ? 4 : 1, "脏行写回次数");
+            });
+        }
+        for (unsigned nth : {1u, 2u, 3u, 4u}) {
+            test("不同位置的错误 R / " + std::to_string(nth), [&] {
+                b.write(BLOCK, 16);
+                mem.rd_delay = 50;
+                if (nth == 3) mem.no_last_at = nth;
+                else mem.fail_at = nth;
+                for (Word w = 0; w < 4; ++w) mem.words[w*16] = 200 + w;
+                b.run({WID, LINE, LD3, EXIT}, GMEM_OOB);
+                expect(mem.peak, depth, "错误注入前在途读数");
+                check_bus();
+                expect(b.debug(0x2a), nth - 1, "错误 R 的 warp");
+                expect(b.debug(0x2b), 3, "错误 R 的 PC");
+                for (Word w = 0; w < 4; ++w)
+                    expect(b.reg(w, 0, 3), w < nth - 1 ? 200 + w : 0, "错误或排空响应污染 GPR");
+                restart();
+            });
+        }
+        test("首个 R 报错时下一笔地址被反压", [&] {
+            b.write(BLOCK, 16);
+            mem.fail_at = 1;
+            mem.rd_delay = 20;
+            b.start({WID, LINE, LD3, EXIT});
+            while (!mem.reads) b.tick();
+            mem.ar_stall = 60;
+            b.finish(GMEM_OOB);
+            expect(mem.reads, depth == 1 ? 1 : 2, "只排空已经拉高 VALID 的请求");
+            expect(b.debug(0x5a), depth == 1 ? 0 : 60, "AR 必须保持到握手");
+            expect(b.debug(0x2a), 0, "首错所属 warp");
+            expect(b.debug(0x2b), 3, "首错 PC");
+            restart();
+        });
+        test("多笔读后脏行替换写错", [&] {
+            // 先写脏索引 3。W0..2 的缺失必须先完成，W3 换出该索引，B 报错。
+            b.write(BLOCK, 16);
+            mem.rd_delay = 60;
+            mem.w_stall = 11;
+            mem.wr_delay = 37;
+            mem.fail_b = true;
+            for (Word w = 0; w < 4; ++w) mem.words[16*w] = 100 + w;
+            b.run({SET42, BASE16K, ri(0x23, 1, 3, 192), BAR, WID, LINE, LD3, EXIT}, GMEM_OOB);
+            expect(mem.peak, std::min(depth, 3u), "替换前的在途读峰值");
+            expect(mem.reads, 4, "写分配和三笔读，B 失败后不能再填充");
+            expect(mem.writes, 1, "写错后不得再次写回");
+            expect(b.debug(0x2a), 3, "替换请求所属 warp");
+            expect(b.debug(0x2b), 7, "替换请求 PC");
+            for (Word w = 0; w < 4; ++w)
+                expect(b.reg(w, 0, 3), w < 3 ? 100 + w : 4u << 12, "脏行替换前的写回");
+            restart();
+        });
+        test("满队列中一笔 AR 被挡住时出现 trap", [&] {
+            b.write(BLOCK, 16);
+            mem.fail_r = true;
+            mem.rd_delay = 180;
+            b.start({WID, LINE, LD3, NOP, NOP, NOP, NOP, NOP, NOP, BAD});
+            while (mem.reads < depth - 1) b.tick();
+            mem.ar_stall = 90;
+            while (!b.debug(0x29)) {}
+            check(b.d.m_axi_arvalid && !b.d.m_axi_arready, "trap 时没有暂停的 AR");
+            b.finish(BAD_INSN);
+            expect(b.debug(0x2b), 10, "排空错误覆盖首错");
+            expect(mem.reads, depth, "异常后新发或漏接 AR");
+            expect(b.debug(0x5a), 90, "AR 背压周期");
+            check(b.debug(0x59) > 180, "没有等完最后一笔 R");
+            check_bus();
+            restart();
         });
     }
     test("读响应背压", [&] {

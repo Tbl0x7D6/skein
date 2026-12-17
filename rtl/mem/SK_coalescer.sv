@@ -1,16 +1,7 @@
-//! coalescer：把一条 warp 级访存请求按 64 B cache line 分组，交给下游（L1 或 AXI）。
-//!
-//! 一条请求可能落到多条 line（最多 `LANES` 条），一次服务一组：
-//!   - `ROUND` 状态算这一组：选还没服务的最低 lane，取和它同 line 的 lane；
-//!     组的 beat 区间 = 组内 lane 地址在 line 内的最小..最大 64-bit beat 号；
-//!   - `TXN` 状态发一次 line 内突发：写用 `WSTRB`（同 word 多 lane 时最高 lane 胜），
-//!     读的 beat 回来时按每条 lane 的 word 偏移选数据、同拍回写多条 lane。
-//!
-//! 分组的组合逻辑在 `ROUND` 结尾寄存一拍，`TXN` 里的回写路径只依赖寄存器
-//! （group_q / addr_q / 计数器），所以不会把 line 比较链拖进寄存器堆的写使能
-//! （P5 综合时踩过一次 200 MHz 违例）。
-//!
-//! `ENABLE=0` 时每组只含一个 lane —— 用来造 M5 的"未合并"基线，语义完全一样。
+//! 将一条 warp 请求分成若干 64 B 行。每个 warp 同时至多有一组在下游。
+//! 末组一经接收就可以取下一条请求，允许不同 warp 的缺失重叠。
+//! 下游原样带回标签（warp、组掩码、各 lane 行内字号），读和写都按返回的
+//! beat 号选 lane。store 数据在 LSU 槽中保留到完成，无需每项保存整行。
 
 `include "SK_config.vh"
 
@@ -18,56 +9,60 @@ module SK_coalescer #(
     parameter int  LANES   = 4,
     parameter int  ENABLE  = `SK_COALESCE,
     parameter int  ADDR_W  = 32,
-    parameter int  LEN_W   = 3            // 一行最多 8 个 beat，长度 - 1 只要 3 位
+    parameter int  WARP_W  = 2,
+    parameter int  META_W  = WARP_W + 5*LANES
 ) (
     input  logic                      clk,
     input  logic                      aresetn,
     input  logic                      flush_i,
     // 请求：LSU 已完成对齐/越界预检查，这里只管合并和搬运
+    output logic                      req_ready_o,
     input  logic                      req_start_i,
+    input  logic [WARP_W-1:0]         req_wid_i,
     input  logic                      req_we_i,
     input  logic [LANES-1:0]          req_mask_i,
     input  logic [LANES-1:0][31:0]    req_addr_i,
-    input  logic [LANES-1:0][31:0]    req_wdata_i,
+    input  logic [LANES-1:0][31:0]    store_data_i,
     // 下游突发接口（L1 或 AXI master）
     output logic                      dn_req_valid_o,
     input  logic                      dn_req_ready_i,
     output logic                      dn_req_we_o,
     output logic [ADDR_W-1:3]         dn_req_addr_o,     // beat 对齐
-    output logic [LEN_W-1:0]          dn_req_len_o,
+    output logic [2:0]                dn_req_len_o,
+    output logic [META_W-1:0]         dn_req_meta_o,
+    input  logic [META_W-1:0]         dn_rsp_meta_i,
+    input  logic [2:0]                dn_rsp_beat_i,
     output logic [63:0]               dn_wdata_o,
     output logic [7:0]                dn_wstrb_o,
-    input  logic                      dn_wbeat_taken_i,
     input  logic                      dn_rbeat_valid_i,
     input  logic [63:0]               dn_rbeat_data_i,
-    input  logic                      dn_rbeat_last_i,
     output logic                      dn_rbeat_ready_o,
     input  logic                      dn_done_i,
     input  logic                      dn_fault_i,
-    // 读数据回写（per lane）
+    // 返回的 warp 编号也用于取 store 数据和定位异常
+    output logic [WARP_W-1:0]         wb_wid_o,
     output logic [LANES-1:0]          wb_we_o,
     output logic [LANES-1:0][31:0]    wb_data_o,
     input  logic                      wb_stall_i,
     // 到 LSU
-    output logic                      busy_o,      // 包括异常后仍须完成的下游事务
+    output logic                      busy_o,      // 分组前端占用
     output logic                      done_o,      // 一拍脉冲
     output logic                      fault_o      // 一拍脉冲
 );
 
-    typedef enum logic [1:0] {ST_IDLE, ST_ROUND, ST_TXN} state_e;
+    typedef enum logic [1:0] {ST_IDLE, ST_ROUND, ST_SEND, ST_WAIT} state_e;
 
     state_e  state_q;
     logic    we_q;
     logic [LANES-1:0]       mask_q;
-    logic [LANES-1:0][31:0] addr_q, wdata_q;
+    logic [WARP_W-1:0]      wid_q;
+    logic [LANES-1:0][31:0] addr_q;
+    logic [LANES-1:0][3:0]  word_offset;
     logic [LANES-1:0]       served_q;
     // 当前组（ROUND 结尾寄存）
     logic [LANES-1:0]       group_q;
     logic [ADDR_W-7:0]      line_base_q;      // 行基址（addr[31:6]，低 6 位是行内偏移）
     logic [2:0]             first_beat_q, last_beat_q;
-    logic    req_taken_q;
-    logic [2:0] wcnt_q, rcnt_q;
-
     // --- ROUND：算这一组 ---
     logic [LANES-1:0] cand;
     logic [LANES-1:0] group;
@@ -129,132 +124,75 @@ module SK_coalescer #(
         end
     end
 
-    // --- TXN：当前 beat 的写数据 / 读回写 ---
-    logic [2:0] cur_wbeat, cur_rbeat;
-
-    assign cur_wbeat = first_beat_q + wcnt_q;
-    assign cur_rbeat = first_beat_q + rcnt_q;
-
-    // ST 的话拼接 8B 数据
-    always_comb begin
-        logic lo_wr, hi_wr;
-        logic [31:0] lo_data, hi_data;
-        lo_wr = 1'b0; hi_wr = 1'b0;
-        lo_data = '0; hi_data = '0;
-        if (we_q) begin
-            for (int lane = 0; lane < LANES; lane++) begin
-                if (group_q[lane] && (addr_q[lane][5:3] == cur_wbeat)) begin
-                    if (addr_q[lane][2]) begin hi_data = wdata_q[lane]; hi_wr = 1'b1; end
-                    else                 begin lo_data = wdata_q[lane]; lo_wr = 1'b1; end
-                end
-            end
-        end
-        dn_wdata_o = {hi_data, lo_data};
-        dn_wstrb_o = {hi_wr ? 4'hF : 4'h0, lo_wr ? 4'hF : 4'h0};
+    for (genvar lane = 0; lane < LANES; lane++) begin : g_offset
+        assign word_offset[lane] = addr_q[lane][5:2];
     end
-
-    logic            beat_has_wb;
-    logic [LANES-1:0] beat_lanes;
-
-    // LD 的话判断这个 beat 有哪些 lane 要写回
-    always_comb begin
-        beat_lanes  = '0;
-        beat_has_wb = 1'b0;
-        if ((state_q == ST_TXN) && !we_q) begin
-            for (int lane = 0; lane < LANES; lane++) begin
-                if (group_q[lane] && (addr_q[lane][5:3] == cur_rbeat)) begin
-                    beat_lanes[lane] = 1'b1;
-                    beat_has_wb      = 1'b1;
-                end
-            end
-        end
-    end
-
-    // 要写回且上游写口忙（core commit 和 lsu 处理的 warp 抢同一个 GPR 写口）的时候反压
-    // 否则持续告诉下游接收这一个 beat
-    logic active;
-    assign busy_o = (state_q != ST_IDLE);
-    assign active = (state_q == ST_TXN) && req_taken_q;
-    assign dn_rbeat_ready_o = active && !we_q && (flush_i || !(wb_stall_i && beat_has_wb));
-
-    always_comb begin
-        wb_we_o   = '0;
-        wb_data_o = '0;
-        for (int lane = 0; lane < LANES; lane++) begin
-            if (beat_lanes[lane]) begin
-                wb_we_o[lane]   = dn_rbeat_valid_i && dn_rbeat_ready_o && !flush_i;
-                wb_data_o[lane] = addr_q[lane][2] ? dn_rbeat_data_i[63:32]
-                                                  : dn_rbeat_data_i[31:0];
-            end
-        end
-    end
-
-    // --- 下游请求 ---
-    assign dn_req_valid_o = (state_q == ST_TXN) && !req_taken_q && !flush_i;
+    assign req_ready_o   = (state_q == ST_IDLE);
+    assign busy_o        = !req_ready_o;
+    assign dn_req_valid_o = (state_q == ST_SEND) && !flush_i;
     assign dn_req_we_o    = we_q;
     assign dn_req_addr_o  = {line_base_q, first_beat_q};
-    assign dn_req_len_o   = LEN_W'(last_beat_q - first_beat_q);
+    assign dn_req_len_o   = last_beat_q - first_beat_q;
+    assign dn_req_meta_o  = {wid_q, group_q, word_offset};
 
-    // L1 命中时 done 和最后的读握手同拍，旁路时 done 晚一拍。
-    // 两条路径都以已接收请求的最终状态为准。
-    logic group_done, last_group;
-    assign group_done = active && dn_done_i;
-    assign last_group = ((served_q | group_q) == mask_q);
-    assign done_o     = group_done && !dn_fault_i && last_group && !flush_i;
-    assign fault_o    = group_done && dn_fault_i && !flush_i;
+    // --- 返回端与分组端独立。L1 可以先返回另一索引的命中 ---
+    logic [LANES-1:0]      rsp_mask, beat_lanes;
+    logic [LANES-1:0][3:0] rsp_word;
+    assign {wb_wid_o, rsp_mask, rsp_word} = dn_rsp_meta_i;
+    always_comb begin
+        dn_wdata_o = '0;
+        dn_wstrb_o = '0;
+        for (int lane = 0; lane < LANES; lane++) begin
+            beat_lanes[lane] = rsp_mask[lane] && (rsp_word[lane][3:1] == dn_rsp_beat_i);
+            wb_data_o[lane] = rsp_word[lane][0] ? dn_rbeat_data_i[63:32] : dn_rbeat_data_i[31:0];
+            // 同字写入保留最高活跃 lane。区间内的空 beat 不改任何字。
+            if (beat_lanes[lane]) begin
+                if (rsp_word[lane][0]) begin
+                    dn_wdata_o[63:32] = store_data_i[lane];
+                    dn_wstrb_o[7:4] = 4'hf;
+                end else begin
+                    dn_wdata_o[31:0] = store_data_i[lane];
+                    dn_wstrb_o[3:0] = 4'hf;
+                end
+            end
+        end
+    end
+
+    assign dn_rbeat_ready_o = !(wb_stall_i && (|beat_lanes));
+    assign wb_we_o = (dn_rbeat_valid_i && dn_rbeat_ready_o && !flush_i) ? beat_lanes : '0;
+
+    // 只有多行访问的非末组需要等自己的响应后再分组。
+    wire more = (state_q == ST_WAIT) && (wb_wid_o == wid_q);
+    assign done_o  = dn_done_i && !dn_fault_i && !more && !flush_i;
+    assign fault_o = dn_done_i &&  dn_fault_i && !flush_i;
 
     always_ff @(posedge clk) begin
-        // 停机时取消尚未接受的组。已接受的组必须继续提供写数据或接收读数据，
-        // 即便 AXI 的 AW 和 W 只完成了一个。此时不写回，也不再发下一组。
-        if (!aresetn || (flush_i && !active)) begin
-            state_q     <= ST_IDLE;
-            we_q        <= 1'b0;
-            mask_q      <= '0;
-            served_q    <= '0;
-            group_q     <= '0;
-            req_taken_q <= 1'b0;
-            wcnt_q      <= '0;
-            rcnt_q      <= '0;
+        if (!aresetn || flush_i) begin
+            state_q <= ST_IDLE;
         end else begin
             unique case (state_q)
-                ST_IDLE: begin
-                    if (req_start_i) begin
-                        we_q      <= req_we_i;
-                        mask_q    <= req_mask_i;
-                        addr_q    <= req_addr_i;
-                        wdata_q   <= req_wdata_i;
-                        served_q  <= '0;
-                        state_q   <= ST_ROUND;
-                    end
+                ST_IDLE: if (req_start_i) begin
+                    wid_q    <= req_wid_i;
+                    we_q     <= req_we_i;
+                    mask_q   <= req_mask_i;
+                    addr_q   <= req_addr_i;
+                    served_q <= '0;
+                    state_q  <= ST_ROUND;
                 end
                 ST_ROUND: begin
-                    // 分组结果寄存一拍：line 比较链不进 TXN 的回写路径
                     group_q      <= group;
                     line_base_q  <= sel_line;
                     first_beat_q <= first_beat;
                     last_beat_q  <= last_beat;
-                    req_taken_q  <= 1'b0;
-                    wcnt_q       <= '0;
-                    rcnt_q       <= '0;
-                    state_q      <= ST_TXN;
+                    state_q      <= ST_SEND;
                 end
-                ST_TXN: begin
-                    if (dn_req_valid_o && dn_req_ready_i) req_taken_q <= 1'b1;
-
-                    if (we_q) begin
-                        if (dn_wbeat_taken_i) wcnt_q <= wcnt_q + 3'd1;
-                    end else if (dn_rbeat_valid_i && dn_rbeat_ready_o && !dn_rbeat_last_i) begin
-                        rcnt_q <= rcnt_q + 3'd1;
-                    end
-
-                    if (group_done) begin
-                        served_q <= served_q | group_q;
-                        state_q  <= (flush_i || dn_fault_i || last_group) ? ST_IDLE : ST_ROUND;
-                    end
+                ST_SEND: if (dn_req_ready_i) begin
+                    served_q <= served_q | group_q;
+                    state_q  <= ((served_q | group_q) == mask_q) ? ST_IDLE : ST_WAIT;
                 end
+                ST_WAIT: if (dn_done_i && more && !dn_fault_i) state_q <= ST_ROUND;
                 default: state_q <= ST_IDLE;
             endcase
         end
     end
-
 endmodule

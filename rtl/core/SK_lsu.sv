@@ -35,7 +35,7 @@ module SK_lsu #(
     output logic [WARP_W-1:0]               sm_wb_wid_o,
     output logic [GPR_W-1:0]                sm_wb_addr_o,
     input  logic                            sm_wb_stall_i,
-    output logic [WARP_W-1:0]               gm_wb_wid_o,
+    input  logic [WARP_W-1:0]               gm_wb_wid_i,
     output logic [GPR_W-1:0]                gm_wb_addr_o,
     // 出错与排空
     output logic                            fault_o,
@@ -50,10 +50,12 @@ module SK_lsu #(
     output logic [LANES-1:0][$clog2(SMEM_BYTES/4)-1:0] smem_addr_o,
     output logic [LANES-1:0][31:0]          smem_wdata_o,
     // global 请求：交给核里的 SK_coalescer
+    input  logic                            gm_req_ready_i,
     output logic                            gm_req_start_o,
+    output logic [WARP_W-1:0]               gm_req_wid_o,
     output logic                            gm_req_we_o,
     output logic [LANES-1:0][31:0]          gm_req_addr_o,
-    output logic [LANES-1:0][31:0]          gm_req_wdata_o,
+    output logic [LANES-1:0][31:0]          gm_store_data_o,
     output logic [LANES-1:0]                gm_req_mask_o,
     input  logic                            gm_done_i,
     input  logic                            gm_fault_i,
@@ -138,7 +140,7 @@ module SK_lsu #(
         end else if (gm_fault_i || (check_q && (check_code != SK_STATUS_OK))) begin
             fault_o      <= 1'b1;
             fault_code_o <= gm_fault_i ? SK_STATUS_GMEM_OOB : check_code;
-            fault_wid_o  <= gm_fault_i ? gm_wb_wid_o : check_wid_q;
+            fault_wid_o  <= gm_fault_i ? gm_wb_wid_i : check_wid_q;
         end
     end
 
@@ -154,31 +156,27 @@ module SK_lsu #(
         end
     end
 
-    // --- global 队首一直保留到最后一组完成，合并器仍然只接一条请求 ---
-    logic gm_valid, gm_started_q;
+    // --- global 按 EX 顺序交给合并器。出队后请求槽仍然忙，直到带标签的响应完成 ---
+    logic gm_valid;
     words_t gm_addr;
     SK_lsu_queue #(.WARPS(WARPS)) u_gm_queue (
         .clk, .aresetn, .flush_i,
         .push_i (enqueue && check_global_q),
         .wid_i  (check_wid_q),
-        .pop_i  (gm_done_i),
+        .pop_i  (gm_req_start_o),
         .valid_o(gm_valid),
-        .wid_o  (gm_wb_wid_o)
+        .wid_o  (gm_req_wid_o)
     );
 
-    assign gm_req_start_o = gm_valid && !gm_started_q && !flush_i;
-    assign gm_req_we_o    = store_q[gm_wb_wid_o];
-    assign gm_req_wdata_o = wdata_q[gm_wb_wid_o];
-    assign gm_req_mask_o  = mask_q[gm_wb_wid_o];
-    assign gm_wb_addr_o   = rd_q[gm_wb_wid_o];
-    assign gm_addr        = addr_q[gm_wb_wid_o];
+    assign gm_req_start_o  = gm_valid && gm_req_ready_i && !flush_i;
+    assign gm_req_we_o     = store_q[gm_req_wid_o];
+    assign gm_req_mask_o   = mask_q[gm_req_wid_o];
+    assign gm_addr         = addr_q[gm_req_wid_o];
+    // 回来的可能是较早的缺失，也可能是另一 warp 的命中。按响应编号取源数据和 rd。
+    assign gm_store_data_o = wdata_q[gm_wb_wid_i];
+    assign gm_wb_addr_o    = rd_q[gm_wb_wid_i];
     for (genvar i = 0; i < LANES; i++) begin : g_global_addr
         assign gm_req_addr_o[i] = 32'(gm_addr[i]) << 2;
-    end
-
-    always_ff @(posedge clk) begin
-        if (!aresetn || flush_i || gm_done_i) gm_started_q <= 1'b0;
-        else if (gm_req_start_o) gm_started_q <= 1'b1;
     end
 
     // --- shared 预处理，与检查并行。每个不同的字只留最高活跃 lane 作代表 ---
@@ -279,7 +277,7 @@ module SK_lsu #(
         done_o = '0;
         if (!flush_i) begin
             if (check_q && (check_mask_q == '0)) done_o[check_wid_q] = 1'b1;
-            if (gm_done_i)    done_o[gm_wb_wid_o] = 1'b1;
+            if (gm_done_i)    done_o[gm_wb_wid_i] = 1'b1;
             if (ev_sts_txn_o) done_o[sm_wid] = 1'b1;
             if (ev_lds_txn_o) done_o[sm_wb_wid_o] = 1'b1;
         end

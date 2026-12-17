@@ -24,7 +24,9 @@ constexpr PerfCounter PERF[] = {
     {0x56, "stall_mem"},     {0x57, "stall_mixed"},   {0x58, "flush_cycles"},
     {0x59, "drain_cycles"},  {0x5a, "axi_stall"},     {0x5b, "axi_resp_wait"},
     {0x5c, "replay_dep"},    {0x5d, "replay_slot"},   {0x5e, "replay_fence"},
-    {0x5f, "fma_lanes"},
+    {0x5f, "fma_lanes"},     {0x60, "axi_rd_sum"},    {0x61, "axi_rd_peak"},
+    {0x62, "axi_rd_active"}, {0x63, "mshr_sum"},      {0x64, "mshr_peak"},
+    {0x65, "mshr_full"},     {0x66, "mshr_block"},    {0x67, "l1_set_block"},
 };
 constexpr uint8_t CLASS_BASE = 0x44;
 constexpr int NUM_CLASS = 15;

@@ -33,13 +33,16 @@
 
 // --- P5 内存层次 ---
 `ifndef SK_GMEM_KB
-`define SK_GMEM_KB       1024   // 核认为的 global 容量（仿真 1 MB；P6 按实际 DDR 容量改）
+`define SK_GMEM_KB       1024   // 每次启动的 global 地址窗口，仿真和 U250 主机均为 1 MiB
 `endif
 `ifndef SK_COALESCE
 `define SK_COALESCE     1      // 1 = 按 64 B 行合并同 warp 的访存；0 = 每 lane 一笔（M5 基线）
 `endif
 `ifndef SK_L1
-`define SK_L1           1      // 1 = global 走 L1；0 = coalescer 直连 AXI（M5 对照）
+`define SK_L1           1      // 1 = 查 L1；0 = 只做组包和拆包，单笔旁路（M5 对照）
+`endif
+`ifndef SK_L1_MSHRS
+`define SK_L1_MSHRS     4      // 直接映射 L1 的在途填充上限，比较 1、2、4
 `endif
 `ifndef SK_MEM_LINE_BYTES
 `define SK_MEM_LINE_BYTES 64   // cache line / coalescer 合并粒度

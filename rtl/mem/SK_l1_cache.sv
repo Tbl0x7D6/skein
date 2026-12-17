@@ -1,407 +1,336 @@
-//! L1 data cache：16 KB、直接映射、行 64 B、写回 + 写分配，阻塞式单 MSHR。
-//!
-//! 位置在 coalescer 和 AXI master 之间，两边都是同一套"burst 接口"：
-//!   - 上游一条请求 = 一次 line 内的 beat 区间（coalescer 分好组）；
-//!   - 下游只会发整行的填充（读 8 beat）和脏行回写（写 8 beat）。
-//! `ENABLE=0` 时整个模块退化成直通（coalescer 直接接 AXI），给 M5 当对照。
-//!
-//! 命中约 2 拍；miss 先逐出脏行再填充。`clear_i` 在 block 开始时全表 invalidate；
-//! `flush_i` 在整台核跑完、LSU 排空后把脏行写回，写完才给 `flush_done_o`——
-//! 这样主机（和 case 的内存窗口）看到的内存才是最终值。
-//!
-//! 地址划分（16 KB / 64 B）：index = addr[13:6]，tag = addr[31:14]，offset = addr[5:0]。
+//! 16 KiB 直接映射，64 B 行，写回、写分配。前端查表和返回端独立。
+//! 读缺失和写分配都只排描述符。AXI 无 ID，按提交顺序把 R 配给 MSHR 队首。
+//! 预约索引直到缓存内容确定。其它索引的命中可越过尚未返回的缺失。
+//! 所有返回共用一个行寄存器，store 到此才从 LSU 请求槽按 beat 取数合并。
+//! ENABLE=0 时只组装 / 拆分一笔 AXI 事务，不查缓存（M5 基线）。
 
 `include "SK_config.vh"
 
 module SK_l1_cache #(
-    parameter int  ENABLE      = `SK_L1,
-    parameter int  SETS        = 256,
-    parameter int  LINE_WORDS  = 16,
-    parameter int  ADDR_W      = 32
+    parameter int ENABLE = `SK_L1,
+    parameter int SETS   = 256,
+    parameter int META_W = 22,
+    parameter int MSHRS  = `SK_L1_MSHRS,
+    parameter int COUNT_W = $clog2(MSHRS + 1)
 ) (
     input  logic               clk,
     input  logic               aresetn,
-    input  logic               clear_i,        // 块开始：全表 invalidate
-    input  logic               flush_i,        // 排空脏行
+    input  logic               clear_i,        // 新 block 清有效位
+    input  logic               abort_i,        // 异常只撤销片上状态，AXI 独立排空
+    input  logic               flush_i,        // 正常结束扫描脏行
     output logic               flush_busy_o,
-    output logic               flush_done_o,   // 一拍脉冲
-    output logic               flush_fault_o,  // 仅随 flush_done_o 有效，无对应 warp
-    // 上游 burst 接口（来自 coalescer）
+    output logic               flush_done_o,
+    output logic               flush_fault_o,
+    output logic               busy_o,
+    // 合并器请求与返回。返回的 beat 号是行内的绝对编号。
     input  logic               up_valid_i,
     output logic               up_ready_o,
     input  logic               up_we_i,
-    input  logic [ADDR_W-1:3]  up_addr_i,      // beat 对齐，低 3 位恒 0
+    input  logic [31:3]        up_addr_i,
     input  logic [2:0]         up_len_i,
+    input  logic [META_W-1:0]  up_meta_i,
+    output logic [META_W-1:0]  up_meta_o,
+    output logic [2:0]         up_beat_o,
     input  logic [63:0]        up_wdata_i,
     input  logic [7:0]         up_wstrb_i,
     output logic               up_wbeat_taken_o,
     output logic               up_rvalid_o,
     output logic [63:0]        up_rdata_o,
-    output logic               up_rlast_o,
     input  logic               up_rready_i,
     output logic               up_done_o,
     output logic               up_fault_o,
-    // 下游 burst 接口（到 AXI master）
+    // 下游单拍整行传输
     output logic               dn_valid_o,
     input  logic               dn_ready_i,
     output logic               dn_we_o,
-    output logic [ADDR_W-1:0]  dn_addr_o,
-    output logic [2:0]         dn_len_o,
-    output logic [63:0]        dn_wdata_o,
-    output logic [7:0]         dn_wstrb_o,
-    input  logic               dn_wbeat_taken_i,
+    output logic [31:6]        dn_line_o,
+    output logic [511:0]       dn_wdata_o,
+    output logic [63:0]        dn_wstrb_o,
     input  logic               dn_rvalid_i,
-    input  logic [63:0]        dn_rdata_i,
-    input  logic               dn_rlast_i,
     output logic               dn_rready_o,
-    input  logic               dn_done_i,
-    input  logic               dn_fault_i,
+    input  logic [511:0]       dn_rdata_i,
+    input  logic               dn_rfault_i,
+    input  logic               dn_wdone_i,
+    input  logic               dn_wfault_i,
     // 性能事件
     output logic               ev_rd_hit_o,
     output logic               ev_rd_miss_o,
     output logic               ev_wr_hit_o,
     output logic               ev_wr_miss_o,
-    output logic               ev_wb_o
+    output logic               ev_wb_o,
+    output logic [COUNT_W-1:0] mshr_used_o,
+    output logic               ev_mshr_full_o,
+    output logic               ev_mshr_block_o,
+    output logic               ev_set_block_o
 );
+    localparam int IDX_W = $clog2(SETS);
+    localparam int TAG_W = 26 - IDX_W;
+    localparam int PTR_W = MSHRS > 1 ? $clog2(MSHRS) : 1;
 
-    localparam int IDX_W = $clog2(SETS);              // 8
-    localparam int TAG_W = ADDR_W - IDX_W - 6;        // 18
-    localparam int BEATS = LINE_WORDS / 2;            // 8 beat = 64 B
+    typedef struct packed {
+        logic [TAG_W-1:0] tag;
+        logic [IDX_W-1:0] idx;
+        logic [2:0] beat, last_beat;
+        logic we;
+        logic [META_W-1:0] meta;
+    } request_t;
 
-    generate
-    if (ENABLE == 0) begin : g_bypass
-        // 直通：coalescer 的 burst 原样交给 AXI master
-        assign up_ready_o       = dn_ready_i;
-        assign dn_valid_o       = up_valid_i;
-        assign dn_we_o          = up_we_i;
-        assign dn_addr_o        = {up_addr_i, 3'b0};
-        assign dn_len_o         = up_len_i;
-        assign dn_wdata_o       = up_wdata_i;
-        assign dn_wstrb_o       = up_wstrb_i;
-        assign up_wbeat_taken_o = dn_wbeat_taken_i;
-        assign up_rvalid_o      = dn_rvalid_i;
-        assign up_rdata_o       = dn_rdata_i;
-        assign up_rlast_o       = dn_rlast_i;
-        assign dn_rready_o      = up_rready_i;
-        assign up_done_o        = dn_done_i;
-        assign up_fault_o       = dn_fault_i;
-        // 旁路没有脏行。每个 flush 请求只应答一次。
-        logic flush_done_q;
-        always_ff @(posedge clk) begin
-            if (!aresetn || clear_i) flush_done_q <= 1'b0;
-            else                     flush_done_q <= flush_i;
-        end
-        assign flush_busy_o     = 1'b0;
-        assign flush_done_o     = flush_done_q;
-        assign flush_fault_o    = 1'b0;
-        assign ev_rd_hit_o      = 1'b0;
-        assign ev_rd_miss_o     = 1'b0;
-        assign ev_wr_hit_o      = 1'b0;
-        assign ev_wr_miss_o     = 1'b0;
-        assign ev_wb_o          = 1'b0;
-    end else begin : g_cache
+    typedef enum logic [2:0] {
+        F_IDLE, F_LOOKUP, F_HIT, F_MISS, F_WRITE, F_ACK, F_SCAN
+    } front_e;
+    typedef enum logic [2:0] {
+        R_IDLE, R_LOAD, R_STORE, R_COMMIT, R_ACK, R_FAULT
+    } response_e;
+    front_e front_q;
+    response_e response_q;
+    request_t req_q, rsp_q;
 
-    typedef enum logic [3:0] {
-        ST_IDLE, ST_WR_BEATS, ST_LOOKUP, ST_RD_DATA, ST_EVICT_REQ, ST_EVICT,
-        ST_FILL_REQ, ST_FILL, ST_WRITE_LINE, ST_RESP,
-        ST_FLUSH_NEXT, ST_FLUSH_READ, ST_FLUSH_REQ, ST_FLUSH_WR
-    } state_e;
+    // 缺失队列。入队和出队可以同拍，各项只存地址、类型和回写标签。
+    request_t misses [MSHRS];
+    logic [MSHRS-1:0] reserved_q;
+    logic [PTR_W-1:0] head_q, tail_q;
+    logic [COUNT_W-1:0] used_q;
+    wire empty = (used_q == '0);
+    wire full = (used_q == COUNT_W'(MSHRS));
+    wire cancel = abort_i || (response_q == R_FAULT);
+    wire allocate = dn_valid_o && dn_ready_i && !dn_we_o;
+    wire fill = dn_rvalid_i && dn_rready_o;
+    wire idle_rsp = (response_q == R_IDLE);
 
-    state_e state_q;
+    function automatic logic [PTR_W-1:0] next_ptr(input logic [PTR_W-1:0] ptr);
+        return (ptr == PTR_W'(MSHRS-1)) ? '0 : ptr + PTR_W'(1);
+    endfunction
 
-    logic [SETS-1:0]  valid_q, dirty_q;
-    logic [TAG_W-1:0] tag_q [SETS];
-    logic [LINE_WORDS*32-1:0] line_rd_q;         // 数据 RAM 的同步读输出
-    logic [LINE_WORDS-1:0][31:0] rd_line_q;      // 数据 RAM 的同步读输出
-
-    // 当前请求
-    logic              we_q;
-    logic [2:0]        len_q;
-    logic [ADDR_W-1:6] line_addr_q;
-    logic [IDX_W-1:0]  idx_q;
-    logic [TAG_W-1:0]  req_tag_q, victim_tag_q;
-    logic [2:0]        first_beat_q;
-    logic              hit_q;
-
-    // 数据缓冲
-    logic [BEATS-1:0][63:0] wbuf_q;
-    logic [BEATS-1:0][7:0]  wstrb_q;
-    logic [LINE_WORDS-1:0][31:0] line_q;         // 命中读出的行 / 被逐出的脏行
-    logic [LINE_WORDS-1:0][31:0] fill_q;         // 填充收集
-
-    logic [3:0] wcnt_q, rcnt_q, fcnt_q;
-    logic [IDX_W-1:0] flush_idx_q;
-    logic       flush_active_q, flush_done_q;
-    logic       fault_q;
-
-    // --- 数据 RAM：一个读口 + 一个整行写口（走 SK_dp_ram 模板，保证落进 BRAM）---
-    logic                 ram_we;
-    logic [IDX_W-1:0]     ram_widx, ram_ridx;
-    logic [LINE_WORDS-1:0][31:0] ram_wdata;
-
-    assign ram_we   = (state_q == ST_WRITE_LINE);
-    assign ram_widx = idx_q;
-    always_comb begin
-        if ((state_q == ST_FLUSH_NEXT) || (state_q == ST_FLUSH_READ)) ram_ridx = flush_idx_q;
-        else                                                          ram_ridx = idx_q;
-    end
-
-    // 行数据来源：命中用刚读出的行，miss 用填充回来的行
-    logic [LINE_WORDS-1:0][31:0] line_src;
-    assign line_src = ((state_q == ST_WRITE_LINE) && !hit_q) ? fill_q : line_q;
-
-    // store 合并：wbuf 的第 k 拍对应 line 的第 first_beat + k 拍
-    logic [LINE_WORDS-1:0][31:0] merge_data;
-    always_comb begin
-        merge_data = line_src;
-        if (we_q) begin
-            for (int b = 0; b < BEATS; b++) begin
-                // 只有前 len+1 拍是这条请求写的，wbuf 其它拍是上一条请求留下的
-                if (3'(b) <= len_q) begin
-                    for (int bi = 0; bi < 8; bi++) begin
-                        // off = (line 内 beat) * 8 + beat 内字节偏移
-                        automatic logic [5:0] off = {first_beat_q + 3'(b), 3'(bi)};
-                        if (wstrb_q[b][bi]) begin
-                            merge_data[off[5:2]][{off[1:0], 3'b0} +: 8] =
-                                wbuf_q[b][bi*8 +: 8];
-                        end
-                    end
-                end
+    always_ff @(posedge clk) begin
+        if (!aresetn || clear_i || cancel) begin
+            used_q     <= '0;
+            reserved_q <= '0;
+            head_q     <= '0;
+            tail_q     <= '0;
+        end else begin
+            if (allocate) begin
+                misses[tail_q] <= req_q;
+                reserved_q[tail_q] <= 1'b1;
+                tail_q <= next_ptr(tail_q);
             end
+            if (fill) begin
+                reserved_q[head_q] <= 1'b0;
+                head_q <= next_ptr(head_q);
+            end
+            unique case ({allocate, fill})
+                2'b10: used_q <= used_q + COUNT_W'(1);
+                2'b01: used_q <= used_q - COUNT_W'(1);
+                default: ;
+            endcase
         end
     end
-    assign ram_wdata = merge_data;
 
-    SK_dp_ram #(.WIDTH(LINE_WORDS * 32), .DEPTH(SETS)) u_line_ram (
-        .clk     (clk),
-        .we_i    (ram_we),
-        .strb_i  ('1),
-        .waddr_i (ram_widx),
-        .wdata_i (ram_wdata),
-        .re_i    (1'b1),
-        .raddr_i (ram_ridx),
-        .rdata_o (line_rd_q)
+    // 同索引的请求必须等填充和 store 合并。前端接受请求后下一拍才查表，
+    // 所以写 RAM 当拍（读填充首拍或 R_COMMIT）就可接收下一笔。返回槽还忙时，
+    // 命中数据保持在 RAM 的同步读口，直到较老请求的最后一拍被接收。
+    logic conflict;
+    wire [IDX_W-1:0] incoming = up_addr_i[IDX_W+5:6];
+    always_comb begin
+        conflict = (response_q == R_STORE) && (rsp_q.idx == incoming);
+        for (int i = 0; i < MSHRS; i++) begin
+            if (reserved_q[i] && misses[i].idx == incoming) conflict = 1'b1;
+        end
+    end
+    assign up_ready_o = (front_q == F_IDLE) && !cancel &&
+                        (ENABLE != 0 ? (!up_valid_i || !conflict) : (empty && idle_rsp));
+    assign busy_o = (front_q != F_IDLE) || !empty || !idle_rsp;
+
+    // 查表读口只在 LOOKUP 或 SCAN 采样地址。之后可等任意拍，受阻时受害行不变。
+    logic [SETS-1:0] valid_q, dirty_q;
+    logic [TAG_W-1:0] tags [SETS];
+    logic [IDX_W-1:0] scan_q;
+    logic [TAG_W-1:0] victim_q;
+    wire [IDX_W-1:0] idx = flush_busy_o ? scan_q : req_q.idx;
+    wire last_set = (scan_q == IDX_W'(SETS - 1));
+    wire lookup = (front_q == F_LOOKUP);
+    wire hit = valid_q[idx] && (tags[idx] == req_q.tag);
+    wire write_ack = (front_q == F_ACK) && dn_wdone_i;
+    wire evict_fail = write_ack && dn_wfault_i && !flush_busy_o;
+    logic [511:0] ram_line;
+    logic [7:0][63:0] line_q;
+    logic [7:0][7:0] strb_q;
+    logic install_q;
+    wire ram_we = (ENABLE != 0) && !cancel && (install_q || response_q == R_COMMIT);
+
+    SK_dp_ram #(.WIDTH(512), .DEPTH(SETS)) u_line_ram (
+        .clk, .we_i(ram_we), .strb_i('1), .waddr_i(rsp_q.idx), .wdata_i(line_q),
+        .re_i(lookup || front_q == F_SCAN), .raddr_i(idx), .rdata_o(ram_line)
     );
-    assign rd_line_q = line_rd_q;
 
-    // --- tag / valid / dirty ---
     always_ff @(posedge clk) begin
         if (!aresetn || clear_i) begin
             valid_q <= '0;
             dirty_q <= '0;
         end else begin
-            if (state_q == ST_WRITE_LINE) begin
-                valid_q[idx_q] <= 1'b1;
-                dirty_q[idx_q] <= we_q;
-                tag_q[idx_q]   <= req_tag_q;
+            if (ram_we) begin
+                valid_q[rsp_q.idx] <= 1'b1;
+                dirty_q[rsp_q.idx] <= rsp_q.we;
+                tags[rsp_q.idx] <= rsp_q.tag;
             end
-            // 传完 beat 仅表示写入了 master 的缓冲。收到成功 B 才能清脏位。
-            if (dn_done_i && !dn_fault_i) begin
-                if (state_q == ST_FLUSH_WR) dirty_q[flush_idx_q] <= 1'b0;
-                if (state_q == ST_EVICT)    dirty_q[idx_q]       <= 1'b0;
-            end
+            // 只有成功 B 响应才清脏位，写回前已经等空返回槽。
+            if (write_ack && !dn_wfault_i) dirty_q[idx] <= 1'b0;
+        end
+        if (lookup || front_q == F_SCAN) victim_q <= tags[idx];
+    end
+
+    // 前端按请求顺序查表。命中可以越过其它索引的缺失，返回端同拍优先接 R。
+    wire dispatch_hit = (front_q == F_HIT) && idle_rsp && !fill;
+    always_ff @(posedge clk) begin
+        if (!aresetn || clear_i || cancel) begin
+            front_q <= F_IDLE;
+            flush_busy_o <= 1'b0;
+            flush_done_o <= 1'b0;
+            flush_fault_o <= 1'b0;
+        end else begin
+            flush_done_o <= 1'b0;
+            flush_fault_o <= 1'b0;
+            unique case (front_q)
+                F_IDLE: begin
+                    if (up_valid_i && up_ready_o) begin
+                        req_q.tag <= up_addr_i[31:IDX_W+6];
+                        req_q.idx <= incoming;
+                        req_q.beat <= up_addr_i[5:3];
+                        req_q.last_beat <= up_addr_i[5:3] + up_len_i;
+                        req_q.meta <= up_meta_i;
+                        req_q.we <= up_we_i;
+                        // 旁路写只组装带字节使能的数据，不先发读。
+                        front_q <= (ENABLE != 0) ? F_LOOKUP : (up_we_i ? F_HIT : F_MISS);
+                    end else if (flush_i) begin
+                        scan_q <= '0;
+                        flush_busy_o <= (ENABLE != 0);
+                        flush_done_o <= (ENABLE == 0);
+                        if (ENABLE != 0) front_q <= F_SCAN;
+                    end
+                end
+                F_LOOKUP: begin
+                    if (hit) front_q <= F_HIT;
+                    else     front_q <= dirty_q[idx] ? F_WRITE : F_MISS;
+                end
+                F_HIT: if (dispatch_hit) front_q <= F_IDLE;
+                F_MISS: if (allocate) front_q <= F_IDLE;
+                F_WRITE: if (dn_valid_o && dn_ready_i) front_q <= F_ACK;
+                F_ACK: if (dn_wdone_i) begin
+                    if (!flush_busy_o) begin
+                        front_q <= dn_wfault_i ? F_IDLE : F_MISS;
+                    end else if (dn_wfault_i || last_set) begin
+                        flush_busy_o <= 1'b0;
+                        flush_done_o <= 1'b1;
+                        flush_fault_o <= dn_wfault_i;
+                        front_q <= F_IDLE;
+                    end else begin
+                        scan_q <= scan_q + IDX_W'(1);
+                        front_q <= F_SCAN;
+                    end
+                end
+                F_SCAN: begin
+                    if (dirty_q[idx]) front_q <= F_WRITE;
+                    else if (last_set) begin
+                        flush_busy_o <= 1'b0;
+                        flush_done_o <= 1'b1;
+                        front_q <= F_IDLE;
+                    end else scan_q <= scan_q + IDX_W'(1);
+                end
+                default: front_q <= F_IDLE;
+            endcase
         end
     end
 
-    // --- 上游响应 ---
-    logic [2:0] rsp_beat;
-    assign rsp_beat = first_beat_q + rcnt_q[2:0];
+    // 写回与填充不交叉。即使 AW、W 不同拍握手，也等 B 成功才发替换读。
+    wire bypass_write = (ENABLE == 0) && (response_q == R_COMMIT);
+    wire writeback = (front_q == F_WRITE) && empty && idle_rsp;
+    assign dn_valid_o = !cancel && (writeback || bypass_write || (front_q == F_MISS && !full));
+    assign dn_we_o    = (front_q == F_WRITE) || bypass_write;
+    assign dn_line_o  = bypass_write ? {rsp_q.tag, rsp_q.idx} :
+                        (dn_we_o ? {victim_q, idx} : {req_q.tag, req_q.idx});
+    assign dn_wdata_o = (ENABLE != 0) ? ram_line : line_q;
+    assign dn_wstrb_o = (ENABLE != 0) ? '1 : strb_q;
+    assign dn_rready_o = idle_rsp && !empty;
 
-    always_comb begin
-        up_rvalid_o = (state_q == ST_RESP);
-        up_rlast_o  = (state_q == ST_RESP) && (rcnt_q[2:0] == len_q);
-        up_rdata_o  = {line_q[rsp_beat*2 + 1], line_q[rsp_beat*2]};
-    end
-
-    assign up_ready_o       = (state_q == ST_IDLE) && !flush_active_q;
-    assign up_wbeat_taken_o = (state_q == ST_WR_BEATS);
-
-    // --- 下游：填充 / 脏行回写 ---
-    logic       dn_is_wb;
-    logic [2:0] dn_beat;
-
-    assign dn_is_wb  = (state_q == ST_EVICT_REQ) || (state_q == ST_EVICT)
-                    || (state_q == ST_FLUSH_REQ) || (state_q == ST_FLUSH_WR);
-    assign dn_valid_o = (state_q == ST_EVICT_REQ) || (state_q == ST_FILL_REQ)
-                     || (state_q == ST_FLUSH_REQ);
-    assign dn_we_o    = dn_is_wb;
-    assign dn_addr_o  = (state_q == ST_FLUSH_REQ)
-                      ? {tag_q[flush_idx_q], flush_idx_q, 6'b0}
-                      : (dn_is_wb ? {victim_tag_q, idx_q, 6'b0}
-                                  : {line_addr_q, 6'b0});
-    assign dn_len_o   = 3'(BEATS - 1);
-
-    always_comb begin
-        dn_wdata_o = '0;
-        dn_wstrb_o = '0;
-        if ((state_q == ST_EVICT) || (state_q == ST_FLUSH_WR)) begin
-            dn_wdata_o = {line_q[dn_beat*2 + 1], line_q[dn_beat*2]};
-            dn_wstrb_o = 8'hFF;
-        end
-    end
-
-    assign dn_rready_o = (state_q == ST_FILL);
+    // 返回端。整行只保存一次。读填充在首 beat 写 RAM，写分配等所有修改完成再写。
+    wire [2:0] beat_q = rsp_q.beat;
+    wire last_beat = (beat_q == rsp_q.last_beat);
+    wire take_load = up_rvalid_o && up_rready_i;
+    wire bypass_done = (response_q == R_ACK) && dn_wdone_i;
+    assign up_meta_o = rsp_q.meta;
+    assign up_beat_o = beat_q;
+    assign up_wbeat_taken_o = (response_q == R_STORE);
+    assign up_rvalid_o = (response_q == R_LOAD);
+    assign up_rdata_o = line_q[beat_q];
+    assign up_fault_o = (response_q == R_FAULT) || (bypass_done && dn_wfault_i);
+    assign up_done_o  = up_fault_o || (take_load && last_beat) || bypass_done ||
+                        ((ENABLE != 0) && (response_q == R_COMMIT));
 
     always_ff @(posedge clk) begin
-        if ((state_q == ST_FILL) && dn_rvalid_i && dn_rready_o) begin
-            fill_q[{fcnt_q[2:0], 1'b0}]     <= dn_rdata_i[31:0];
-            fill_q[{fcnt_q[2:0], 1'b0} + 1] <= dn_rdata_i[63:32];
+        if (!aresetn || clear_i || cancel) begin
+            response_q <= R_IDLE;
+            install_q <= 1'b0;
+        end else begin
+            install_q <= 1'b0;
+            unique case (response_q)
+                R_IDLE: begin
+                    if (evict_fail) begin
+                        rsp_q <= req_q;
+                        response_q <= R_FAULT;
+                    end else if (fill) begin
+                        rsp_q <= misses[head_q];
+                        line_q <= dn_rdata_i;
+                        install_q <= !dn_rfault_i && !misses[head_q].we;
+                        if (dn_rfault_i) response_q <= R_FAULT;
+                        else response_q <= misses[head_q].we ? R_STORE : R_LOAD;
+                    end else if (dispatch_hit) begin
+                        rsp_q <= req_q;
+                        line_q <= (ENABLE != 0) ? ram_line : '0;
+                        strb_q <= '0;
+                        response_q <= req_q.we ? R_STORE : R_LOAD;
+                    end
+                end
+                R_LOAD: if (take_load) begin
+                    if (last_beat) response_q <= R_IDLE;
+                    else rsp_q.beat <= beat_q + 3'd1;
+                end
+                R_STORE: begin
+                    for (int b = 0; b < 8; b++) begin
+                        if (up_wstrb_i[b]) line_q[beat_q][8*b +: 8] <= up_wdata_i[8*b +: 8];
+                    end
+                    strb_q[beat_q] <= up_wstrb_i;
+                    if (last_beat) response_q <= R_COMMIT;
+                    else rsp_q.beat <= beat_q + 3'd1;
+                end
+                R_COMMIT: begin
+                    if (ENABLE != 0) response_q <= R_IDLE;
+                    else if (dn_ready_i) response_q <= R_ACK;
+                end
+                R_ACK: if (dn_wdone_i) response_q <= R_IDLE;
+                default: response_q <= R_IDLE;
+            endcase
         end
     end
 
-    always_ff @(posedge clk) begin
-        if (state_q == ST_FILL) begin
-            if (dn_rvalid_i && dn_rready_o && dn_rlast_i) fcnt_q <= '0;
-            else if (dn_rvalid_i && dn_rready_o)          fcnt_q <= fcnt_q + 4'd1;
-        end else begin
-            fcnt_q <= '0;
-        end
+    assign ev_rd_hit_o  = lookup &&  hit && !req_q.we;
+    assign ev_rd_miss_o = lookup && !hit && !req_q.we;
+    assign ev_wr_hit_o  = lookup &&  hit &&  req_q.we;
+    assign ev_wr_miss_o = lookup && !hit &&  req_q.we;
+    assign ev_wb_o = writeback && dn_valid_o && dn_ready_i;
+    assign mshr_used_o = (ENABLE != 0) ? used_q : '0;
+    assign ev_mshr_full_o  = (ENABLE != 0) && full;
+    assign ev_mshr_block_o = ev_mshr_full_o && (front_q == F_MISS);
+    assign ev_set_block_o  = (ENABLE != 0) && (front_q == F_IDLE) && up_valid_i && conflict;
 
-        if ((state_q == ST_EVICT) || (state_q == ST_FLUSH_WR)) begin
-            if (dn_wbeat_taken_i) dn_beat <= dn_beat + 3'd1;
-        end else begin
-            dn_beat <= '0;
-        end
-    end
-
-    // --- 事件 / 完成 ---
-    assign ev_rd_hit_o  = (state_q == ST_RD_DATA) && hit_q && !we_q;
-    assign ev_rd_miss_o = (state_q == ST_RD_DATA) && !hit_q && !we_q;
-    assign ev_wr_hit_o  = (state_q == ST_RD_DATA) && hit_q && we_q;
-    assign ev_wr_miss_o = (state_q == ST_RD_DATA) && !hit_q && we_q;
-    assign ev_wb_o      = ((state_q == ST_EVICT_REQ) || (state_q == ST_FLUSH_REQ))
-                       && dn_ready_i;
-
-    assign up_done_o  = up_fault_o || ((state_q == ST_WRITE_LINE) && we_q)
-                     || ((state_q == ST_RESP) && up_rvalid_o && up_rready_i
-                         && (rcnt_q[2:0] == len_q));
-    assign up_fault_o = fault_q && !flush_done_q;
-    assign flush_busy_o = flush_active_q;
-    assign flush_done_o = flush_done_q;
-    assign flush_fault_o = flush_done_q && fault_q;
-
-    // 写响应到来前（包括握手当拍）必须还能找到脏行。
 `ifdef VERILATOR
     always_ff @(posedge clk) begin
-        if (aresetn && state_q == ST_FLUSH_WR) assert (dirty_q[flush_idx_q]);
-        if (aresetn && state_q == ST_EVICT) assert (dirty_q[idx_q]);
-    end
-`endif
-
-    // --- 主状态机 ---
-    always_ff @(posedge clk) begin
-        if (!aresetn) begin
-            state_q        <= ST_IDLE;
-            we_q           <= 1'b0;
-            len_q          <= '0;
-            line_addr_q    <= '0;
-            idx_q          <= '0;
-            req_tag_q      <= '0;
-            victim_tag_q   <= '0;
-            first_beat_q   <= '0;
-            hit_q          <= 1'b0;
-            wcnt_q         <= '0;
-            rcnt_q         <= '0;
-            flush_idx_q    <= '0;
-            flush_active_q <= 1'b0;
-            flush_done_q   <= 1'b0;
-            fault_q        <= 1'b0;
-        end else begin
-            flush_done_q <= 1'b0;
-            fault_q      <= 1'b0;
-
-            unique case (state_q)
-                ST_IDLE: begin
-                    if (up_valid_i && up_ready_o) begin
-                        we_q         <= up_we_i;
-                        len_q        <= up_len_i;
-                        line_addr_q  <= up_addr_i[ADDR_W-1:6];
-                        idx_q        <= up_addr_i[IDX_W+5:6];
-                        req_tag_q    <= up_addr_i[ADDR_W-1:IDX_W+6];
-                        first_beat_q <= up_addr_i[5:3];
-                        wcnt_q       <= '0;
-                        rcnt_q       <= '0;
-                        state_q      <= up_we_i ? ST_WR_BEATS : ST_LOOKUP;
-                    end else if (flush_i && !flush_active_q && !up_valid_i) begin
-                        flush_active_q <= 1'b1;
-                        flush_idx_q    <= '0;
-                        state_q        <= ST_FLUSH_NEXT;
-                    end
-                end
-                ST_WR_BEATS: begin
-                    wbuf_q[wcnt_q[2:0]]  <= up_wdata_i;
-                    wstrb_q[wcnt_q[2:0]] <= up_wstrb_i;
-                    if (wcnt_q[2:0] == len_q) state_q <= ST_LOOKUP;
-                    else                 wcnt_q <= wcnt_q + 4'd1;
-                end
-                ST_LOOKUP: begin
-                    hit_q        <= valid_q[idx_q] && (tag_q[idx_q] == req_tag_q);
-                    victim_tag_q <= tag_q[idx_q];
-                    state_q      <= ST_RD_DATA;
-                end
-                ST_RD_DATA: begin
-                    line_q <= rd_line_q;
-                    if (hit_q) begin
-                        state_q <= we_q ? ST_WRITE_LINE : ST_RESP;
-                    end else begin
-                        state_q <= dirty_q[idx_q] ? ST_EVICT_REQ : ST_FILL_REQ;
-                    end
-                end
-                ST_EVICT_REQ: if (dn_ready_i) state_q <= ST_EVICT;
-                ST_EVICT: if (dn_done_i) state_q <= ST_FILL_REQ;
-                ST_FILL_REQ: if (dn_ready_i) state_q <= ST_FILL;
-                ST_FILL: begin
-                    if (dn_done_i) state_q <= ST_WRITE_LINE;
-                end
-                ST_WRITE_LINE: begin
-                    line_q <= merge_data;
-                    state_q <= we_q ? ST_IDLE : ST_RESP;
-                end
-                ST_RESP: begin
-                    if (up_rvalid_o && up_rready_i) begin
-                        if (rcnt_q[2:0] == len_q) state_q <= ST_IDLE;
-                        else                 rcnt_q <= rcnt_q + 4'd1;
-                    end
-                end
-                ST_FLUSH_NEXT: begin
-                    if (dirty_q[flush_idx_q]) begin
-                        state_q <= ST_FLUSH_READ;
-                    end else if (flush_idx_q == IDX_W'(SETS - 1)) begin
-                        flush_active_q <= 1'b0;
-                        flush_done_q   <= 1'b1;
-                        state_q        <= ST_IDLE;
-                    end else begin
-                        flush_idx_q <= flush_idx_q + IDX_W'(1);
-                    end
-                end
-                ST_FLUSH_READ: begin
-                    line_q  <= rd_line_q;
-                    state_q <= ST_FLUSH_REQ;
-                end
-                ST_FLUSH_REQ: if (dn_ready_i) state_q <= ST_FLUSH_WR;
-                ST_FLUSH_WR: begin
-                    if (dn_done_i) begin
-                        if (dn_fault_i || flush_idx_q == IDX_W'(SETS - 1)) begin
-                            flush_active_q <= 1'b0;
-                            flush_done_q   <= 1'b1;
-                            state_q        <= ST_IDLE;
-                        end else begin
-                            flush_idx_q <= flush_idx_q + IDX_W'(1);
-                            state_q     <= ST_FLUSH_NEXT;
-                        end
-                    end
-                end
-                default: state_q <= ST_IDLE;
-            endcase
-
-            if (dn_fault_i) begin
-                fault_q <= 1'b1;
-                state_q <= ST_IDLE;
-            end
+        if (aresetn && !clear_i && !cancel) begin
+            assert ($countones(reserved_q) == int'(used_q));
+            if (fill) assert (reserved_q[head_q]);
+            if (allocate) assert (!reserved_q[tail_q]);
+            if (flush_i) assert (!busy_o);
+            if (front_q == F_ACK) assert (dirty_q[idx] && empty && idle_rsp);
+            if (ram_we && lookup) assert (idx != rsp_q.idx);
         end
     end
-
-    end
-    endgenerate
-
+`endif
 endmodule
