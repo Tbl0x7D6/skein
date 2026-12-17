@@ -101,7 +101,7 @@ def connectivity(out):
     units = []
     for link in links:
         ip = ips[int(link["m_ip_layout_index"])]
-        name = ip["m_name"].removeprefix("SK_afu:")
+        name = ip["m_name"].partition(":")[2]
         (cu,) = [u for u in region["compute_units"] if u["cu_name"] == name]
         control = int(ip["m_base_address"], 0)
         require(ip["m_name"] == f"SK_afu:{name}" and ip["m_ip_control"] == "AP_CTRL_HS"
@@ -112,8 +112,9 @@ def connectivity(out):
         bank = int(link["mem_data_index"])
         require(link["arg_index"] == "8" and bank in (1, 2), f"{name} 参数 8 或 DDR 编号不符")
         mem = memories[bank]
-        require(mem["m_tag"] == f"bank{bank}" and mem["m_type"] == "MEM_DDR4"
-                and mem["m_used"] == "1", f"{name} DDR 映射不符")
+        require(mem["m_tag"] == f"bank{bank}" and mem["m_type"] == "MEM_DDR4" and mem["m_used"] == "1"
+                and int(mem["m_base_address"], 0) == (4+bank) << 36
+                and int(mem["m_sizeKB"], 0) == 16 << 20, f"{name} DDR 映射不符")
         (target,) = [m for m in system["xsa"]["device_topology"] if m["tag"] == mem["m_tag"]]
         require(target["spTag"] == f"DDR[{bank}]" and target["slr"] == f"SLR{bank}" and target["used"] == "yes"
                 and int(target["base_address"], 0) == int(mem["m_base_address"], 0)
