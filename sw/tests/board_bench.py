@@ -11,6 +11,7 @@ import sys
 
 
 PROGRAMS = ("vecadd_stream", "vecadd_pad", "vecadd_lines", "sgemm64", "tile", "unroll", "columns", "rowmajor")
+LAYOUTS = ("layout_base", "layout_in", "layout_out", "layout_both")
 # 这些计数由指令语义和活跃线程决定，不随 DDR 延迟变化。
 FIXED = ("retired", "barriers", "active_lanes", "fma_lanes", "lds_txn", "sts_txn", "lds_replay", "sts_replay")
 HOST = Path(__file__).resolve().parents[1] / "runtime/skein_run"
@@ -25,20 +26,25 @@ def digest(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
-def programs(build, shape):
+def programs(build, shape, layout=False):
     lanes, warps = map(int, shape.split("x"))
     sizes = [16] if lanes*warps == 16 else [16, 32]
-    with (build / "bench-shapes/report.csv").open() as stream:
-        rows = {}
-        for row in csv.DictReader(stream):
-            if row["shape"] == shape and row["delay"] == "20":
-                key = int(row["threads"]), row["program"]
-                require(key not in rows, f"{shape} 重复的 RTL 对照 {key}")
-                rows[key] = row
+    # 独占行对照仍带上同一份标定程序和原版 rowmajor，便于分离展开循环本身的影响。
+    names = ("vecadd_stream", "rowmajor", *LAYOUTS) if layout else PROGRAMS
+    rows = {}
+    for suite in (("bench-shapes", "bench-layout") if layout else ("bench-shapes",)):
+        with (build / suite / "report.csv").open() as stream:
+            for row in csv.DictReader(stream):
+                if row["shape"] == shape and row["delay"] == "20":
+                    key = int(row["threads"]), row["program"]
+                    require(key not in rows, f"{shape} 重复的 RTL 对照 {key}")
+                    rows[key] = row
     for threads in sizes:
-        path = build / ("bench" if shape == "4x4" else f"bench-{shape}/{threads}")
-        for name in PROGRAMS:
+        for name in names:
             row = rows[threads, name]
+            path = build / ("bench" if shape == "4x4" else f"bench-{shape}/{threads}")
+            if name in LAYOUTS:
+                path = build / "bench-layout" / shape / str(threads)
             binary = path / "latency-20" / name / f"{name}.bin"
             require(digest(binary) == row["image_sha256"], f"{binary} 与 RTL 对拍的镜像不同")
             workload = ("vecadd_pad" if name == "vecadd_pad" else
@@ -151,7 +157,7 @@ def run(args):
     image = args.link / "skein.xclbin"
     require(info["wns"] >= 0 and info["whs"] >= 0 and info["mhz"] > 0 and digest(image) == info["xclbin_sha256"],
             "镜像哈希或时序未通过")
-    cases = list(programs(args.build, info["shape"]))
+    cases = list(programs(args.build, info["shape"], args.layout))
     out = args.out
     out.mkdir(parents=True)
     host = [HOST, "--xclbin", image]
@@ -202,6 +208,7 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path, help="新建的板测输出目录")
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeat", type=int, default=51)
+    parser.add_argument("--layout", action="store_true", help="单独跑矩阵读写分工、原 rowmajor 和标定程序")
     args = parser.parse_args()
     if not (1 <= args.repeat <= 65535 and 0 <= args.warmup <= 65535):
         parser.error("请检查预热与正式样本次数")

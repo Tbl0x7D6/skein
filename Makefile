@@ -37,7 +37,7 @@ WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
 .PHONY: help asm sim test lint rtl-lint rtl-sim regfile lsu protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare regress clean
 .PHONY: mshr $(MSHR_JOBS) mshr-prepare bench bench-prepare bench-shapes bench-shapes-prepare fetch lsu-xsim
-.PHONY: $(EXTRA_BENCH) $(addsuffix -prepare,$(EXTRA_BENCH)) board-check
+.PHONY: $(EXTRA_BENCH) $(addsuffix -prepare,$(EXTRA_BENCH)) bench-layout board-check
 
 help:
 	@echo "make asm [SRC=...]   汇编 kernel 到 $(BUILD)/<kernel>.bin"
@@ -61,7 +61,8 @@ help:
 	@echo "make bench-4x8       4×8 以 16、32 线程平分相同工作量，报告在 $(BUILD)/bench-4x8/"
 	@echo "make bench-8x4       8×4 以 16、32 线程平分相同工作量，报告在 $(BUILD)/bench-8x4/"
 	@echo "make bench-shapes    三种形状的等线程和满载对照，报告在 $(BUILD)/bench-shapes/"
-	@echo "make board-check     运行 bench-shapes 并用 RTL 计数测试板测检查器，无需 XRT 和板卡"
+	@echo "make bench-layout    只改矩阵乘搬运的地址分工，报告在 $(BUILD)/bench-layout/"
+	@echo "make board-check     运行 bench-shapes 和 bench-layout 并测试板测检查器，无需 XRT 和板卡"
 	@echo "make fetch           运行 bench，再逐拍检查 1–4 个 warp 的发射序列，记录在 $(BUILD)/fetch/"
 	@echo "make build-check     检查构建依赖、失败退出码和打包脚本，无需 Vivado"
 	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + lsu + protocol + shapes + fetch + board-check + mshr + build-check"
@@ -205,7 +206,10 @@ bench-shapes-prepare:
 bench-shapes: bench-shapes-prepare bench $(EXTRA_BENCH)
 	python3 cases/bench/compare.py $(BUILD)
 
-board-check: bench-shapes
+bench-layout: $(RTL_TB) $(foreach s,$(EXTRA_SHAPES),$(BUILD)/obj_$(s)/tb_core)
+	CARGO=$(CARGO) python3 cases/bench/layout.py $(BUILD)
+
+board-check: bench-shapes bench-layout
 	CARGO=$(CARGO) python3 tb/test_board.py $(BUILD)
 
 # 深度进入目标路径，防止把不同宏配置编译成同一份二进制。各深度共用同一套 R1 测试。

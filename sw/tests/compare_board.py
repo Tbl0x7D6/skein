@@ -16,7 +16,7 @@ def sample_name(case):
     return f"{case['threads']}-{case['program']}.csv"
 
 
-def compare(build, runs):
+def compare(build, runs, layout=False):
     links, inputs, images = {}, {}, {}
     counts = Counter()
     records = set()
@@ -36,7 +36,7 @@ def compare(build, runs):
         settings.add((record["host_sha256"], repeat, warmup, info["mhz"]))
         require(len(settings) == 1 and warmup >= 0, f"{path} 主机程序、采样条件或频率不一致")
         if shape not in inputs:
-            inputs[shape] = [case for _, case in programs(build, shape)]
+            inputs[shape] = [case for _, case in programs(build, shape, layout)]
         require(inputs[shape] == record["cases"], f"{path} 与 RTL 对照程序不同")
 
         first = []
@@ -81,9 +81,10 @@ if __name__ == "__main__":
     parser.add_argument("build", type=Path, help="make board-check 的 BUILD 目录")
     parser.add_argument("output", type=Path, help="新建的汇总 CSV 路径")
     parser.add_argument("runs", type=Path, nargs="+", help="每个目录来自一次 board_bench.py")
+    parser.add_argument("--layout", action="store_true", help="汇总单独的矩阵读写分工实验")
     args = parser.parse_args()
     try:
-        rows = compare(args.build, args.runs)
+        rows = compare(args.build, args.runs, args.layout)
         write_csv(args.output, rows)
         print(f"{args.output} 共 {len(rows)} 组，每组 {rows[0]['rounds']} 轮、{rows[0]['samples']} 个正式样本")
     except (OSError, ValueError, KeyError) as error:

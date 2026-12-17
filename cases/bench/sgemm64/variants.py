@@ -37,13 +37,13 @@ copy:
 """
 
 
-def dot_step(k, columns, rowmajor):
+def dot_step(k, columns, rowmajor, column_bytes):
     """r22、r23 指向本组的 A、B。先保留四个随 lane 变化的值，再逐个读广播值。"""
     yield f"; k + {k}，r1..r16 按行放 4×4 个累加器"
     if columns:
-        # lane 对应列。B 的列号相差 16，A 的行号连续。
+        # 读 B 和写 C 使用相同的列间距，A 的行号连续。
         for j in range(4):
-            yield f"LDS r{17+j}, [r23+{k*256 + j*64}]"
+            yield f"LDS r{17+j}, [r23+{k*256 + j*column_bytes}]"
         for i in range(4):
             offset = i*256 + k*4 if rowmajor else k*256 + i*4
             yield f"LDS r21, [r22+{offset}]"
@@ -59,7 +59,7 @@ def dot_step(k, columns, rowmajor):
                 yield f"FMA r{1+i*4+j}, r{17+i}, r21"
 
 
-def tiles(threads, unroll, columns=False, rowmajor=False):
+def tiles(threads, unroll, columns=False, rowmajor=False, *, layout_lanes=None, separate_c=False):
     """r25 为当前块的 A 或 B 偏移，r26 为剩余块数，r28 为 C 首地址。"""
     yield "SREAD r27, S_TID"
     if threads == 32:
@@ -68,9 +68,21 @@ def tiles(threads, unroll, columns=False, rowmajor=False):
         yield "ANDI r25, r27, 16"
         yield "ANDI r27, r27, 15"
         yield "SHLI r25, r25, 3"   # 8 块 × 4 字 × 4 B
+    column_bytes = 64
     if columns:
-        yield "; 第 t 块的坐标为 (4*t + i, tid + 16*j)"
-        yield "SHLI r27, r27, 2"
+        if layout_lanes is None:
+            yield "; 第 t 块的坐标为 (4*t + i, tid + 16*j)"
+            yield "SHLI r27, r27, 2"
+        else:
+            # 低四位分成列组 g 和 lane。L 是 warp 宽度，每组仍算 4L 个列位置。
+            # 共用行时列号 = g*L + lane + 16*j，独占行时 = g*4L + lane + L*j。
+            yield f"ANDI r23, r27, {layout_lanes-1}"
+            yield f"ANDI r27, r27, {16-layout_lanes}"
+            yield "SHLI r23, r23, 2"
+            yield f"SHLI r27, r27, {4 if separate_c else 2}"
+            yield "ADD r27, r27, r23"
+            if separate_c:
+                column_bytes = 4*layout_lanes
         yield "ADD r28, r27, r3"
         yield "LI r29, 1024"
     else:
@@ -97,7 +109,7 @@ def tiles(threads, unroll, columns=False, rowmajor=False):
     yield f"LI r24, {64 // unroll}"
     yield "k_loop:"
     for k in range(unroll):
-        yield from dot_step(k, columns, rowmajor)
+        yield from dot_step(k, columns, rowmajor, column_bytes)
     yield f"ADDI r22, r22, {unroll * (4 if rowmajor else 256)}"
     yield f"ADDI r23, r23, {unroll * 256}"
     yield "ADDI r24, r24, -1"
@@ -105,7 +117,7 @@ def tiles(threads, unroll, columns=False, rowmajor=False):
     if columns:
         for i in range(4):
             for j in range(4):
-                yield f"STG [r28+{i*256 + j*64}], r{1+i*4+j}"
+                yield f"STG [r28+{i*256 + j*column_bytes}], r{1+i*4+j}"
         yield "ADD r28, r28, r29"
         yield "ADD r25, r25, r29" if rowmajor else "ADDI r25, r25, 16"
     else:
@@ -122,9 +134,64 @@ def tiles(threads, unroll, columns=False, rowmajor=False):
     yield "EXIT"
 
 
-def programs(threads=16):
+def copy_lines(threads, lanes, separate):
+    """每轮每 warp 搬 16 个 A 字和 16 个 B 字。两种分工只改变地址立即数。"""
+    pieces = 16//lanes
+    stride = 4*(lanes if separate else threads)
+    yield "SREAD r1, S_PTR_A"
+    yield "SREAD r2, S_PTR_B"
+    yield "SREAD r3, S_PTR_C"
+    yield "SREAD r4, S_WID"
+    yield f"SHLI r4, r4, {6 if separate else (4*lanes).bit_length()-1}"
+    yield "SREAD r6, S_LANEID"
+    yield "SHLI r6, r6, 2"
+    yield "ADD r4, r4, r6"
+    yield f"LI r5, {64*(threads//lanes)}"
+    yield "ADD r6, r1, r4"
+    yield "ADD r7, r2, r4"
+    yield "LI r8, 16384"
+    yield "ADD r8, r8, r4"
+    yield f"LI r9, {4096//threads//pieces}"
+    yield "copy:"
+    for i in range(pieces):
+        # 共用行按 block 跨步，独占行只跨一个 warp。片上布局仍为行主序。
+        yield f"LDG r10, [r6+{i*stride}]"
+        yield f"STS [r4+{i*stride}], r10"
+        yield f"LDG r11, [r7+{i*stride}]"
+        yield f"STS [r8+{i*stride}], r11"
+    for reg in (6, 4, 7, 8):
+        yield f"ADD r{reg}, r{reg}, r5"
+    yield "ADDI r9, r9, -1"
+    yield "BRNZ r9, copy"
+    yield "BAR"
+
+
+def render(threads, name, prefix, body):
+    source = f"; {name}    int32 64×64，要求 block_dim = {threads}，grid = 1\n" + prefix + "\n"
+    for line in body:
+        if line.endswith(":") or line.startswith(";"):
+            source += line + "\n"
+        else:
+            op, _, args = line.partition(" ")
+            source += f"        {op:<8}{args}".rstrip() + "\n"
+    return source
+
+
+LAYOUTS = ("layout_base", "layout_in", "layout_out", "layout_both")
+
+
+def programs(threads=16, *, layout_lanes=None):
     if threads not in (16, 32):
         raise ValueError("分块只支持 16 或 32 线程")
+    if layout_lanes is not None:
+        if layout_lanes not in (4, 8):
+            raise ValueError("独占行实验只支持 4 或 8 lane")
+        for name in LAYOUTS:
+            copy = copy_lines(threads, layout_lanes, name in ("layout_in", "layout_both"))
+            body = tiles(threads, 4, columns=True, rowmajor=True, layout_lanes=layout_lanes,
+                         separate_c=name in ("layout_out", "layout_both"))
+            yield name, render(threads, name, "", (*copy, *body))
+        return
     original = (HERE / "sgemm64.s").read_text()
     # 前三版与原版逐条共用到 BAR 为止的协作搬运。跳过只描述原版的文件头。
     lines = original.splitlines(keepends=True)
@@ -139,17 +206,10 @@ def programs(threads=16):
         ("rowmajor", COPY_ROWS.format(step=threads*4, copies=4096//threads),
          tiles(threads, 4, columns=True, rowmajor=True)),
     ):
-        source = f"; {name}    int32 64×64，要求 block_dim = {threads}，grid = 1\n" + prefix + "\n"
-        for line in body:
-            if line.endswith(":") or line.startswith(";"):
-                source += line + "\n"
-            else:
-                op, _, args = line.partition(" ")
-                source += f"        {op:<8}{args}".rstrip() + "\n"
-        yield name, source
+        yield name, render(threads, name, prefix, body)
 
 
-def write_cases(directory, randomize=False, threads=16, lanes=4):
+def write_cases(directory, randomize=False, threads=16, lanes=4, *, layout=False):
     """沿用原版的启动参数、矩阵地址、C 的哨兵和读回窗口。"""
     directory.mkdir(parents=True, exist_ok=True)
     spec = (HERE / "sgemm64.toml").read_text().split('program = "sgemm64.s"', 1)[1]
@@ -162,7 +222,7 @@ def write_cases(directory, randomize=False, threads=16, lanes=4):
                 f'gen = "random_i32"\nargs = {{ n = 4096, seed = {seed} }}',
             )
     cases = {}
-    for name, source in programs(threads):
+    for name, source in programs(threads, layout_lanes=lanes if layout else None):
         (directory / f"{name}.s").write_text(source)
         case = directory / f"{name}.toml"
         case.write_text(f'program = "{name}.s"{spec}')
