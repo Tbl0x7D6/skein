@@ -12,6 +12,8 @@ cd "$tmp"
 export PATH="$tmp/bin:$PATH"
 unset MAKEFLAGS MFLAGS MAKEOVERRIDES BUILD XO VIVADO BUILD_RC LINK_RC IMPL_MSHRS IMPL_SHAPES IMPL_PERIOD
 
+python3 tb/test_link.py
+
 # Vivado 在目录和正文里各写一次内部约束检查。任意一处非零都不能放行。
 PYTHONPATH=syn/u250 python3 - <<'PY'
 from check_link import timing

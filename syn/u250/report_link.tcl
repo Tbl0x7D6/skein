@@ -50,6 +50,7 @@ proc crossing_nets {} {
     set crossing {}
     set memory {}
     set s01 {}
+    set s02 {}
     foreach name [lsort [array names cross]] {
         set n [get_nets [list $name]]
         set driver [get_pins -quiet -leaf -of_objects $n -filter {DIRECTION == OUT}]
@@ -62,12 +63,15 @@ proc crossing_nets {} {
             if {$to eq "" || $to eq $from} {continue}
             # 同一张网还可能有本地负载。时序只经跨区的输入引脚，不能直接用整张网。
             lappend crossing $load
-            if {[regexp {(^|/)(memory_subsystem|SK_afu_1)/} $driver] ||
-                [regexp {(^|/)(memory_subsystem|SK_afu_1)/} $load]} {
+            if {[regexp {(^|/)(memory_subsystem|SK_afu_[12])/} $driver] ||
+                [regexp {(^|/)(memory_subsystem|SK_afu_[12])/} $load]} {
                 lappend memory $load
-                # 两种 BD 的 SmartConnect 都把 CU 接在 S01，主机接在 S00。
+                # 目标互连的 S00 接主机，S01/S02 接 CU 或 SLR2 的两核汇合口。
+                # check_link.py 同时从内存子系统的 BD 逐段检查这些连接。
                 if {[regexp {/interconnect_(m00_axi_mem00|ddr4_mem01)/inst/s01_} "$driver $load"]} {
                     lappend s01 $load
+                } elseif {[regexp {/interconnect_ddr4_mem01/inst/s02_} "$driver $load"]} {
+                    lappend s02 $load
                 }
             }
             if {$to in $visited} {continue}
@@ -76,29 +80,44 @@ proc crossing_nets {} {
         }
     }
     close $fd
-    return [list crossing $crossing memory_or_cu $memory s01 $s01]
+    return [list crossing $crossing memory_or_cu $memory s01 $s01 s02 $s02]
 }
 
-set cu [get_cells -hier -filter {NAME == SK_afu_1 || NAME =~ */SK_afu_1}]
-if {[llength $cu] != 1} {error "Expected one SK_afu_1, found $cu"}
-set parent [get_property PARENT $cu]
-set leaf [get_cells -hier -filter "IS_PRIMITIVE && NAME =~ $cu/* && LOC != \"\" && REF_NAME != GND && REF_NAME != VCC"]
-# 综合可能消除层次边界上的时钟引脚。直接查询核内触发器使用的时钟。
-set ff [filter $leaf {REF_NAME =~ FD*}]
-set clk [get_clocks -of_objects [get_pins -of_objects $ff -filter {REF_PIN_NAME == C}]]
-if {[llength $clk] != 1} {error "Expected one kernel clock, found $clk"}
-set fd [open placement.txt w]
-puts $fd "cu=$cu"
-puts $fd "clock=$clk"
-puts $fd "period_ns=[get_property PERIOD $clk]"
-set pb [get_pblocks -quiet pblock_dynamic_SLR2]
-if {[llength $pb]} {puts $fd "slr2_soft=[get_property IS_SOFT $pb]"}
-foreach s [get_slrs] {
-    set i [get_property SLR_INDEX $s]
-    set placed [filter $leaf "SLR_INDEX == $i"]
-    puts $fd "slr$i=[llength $placed]"
+# 同一 XCLBIN 可以有一个或两个同名核的实例。不要从控制地址大小推断 CU 顺序。
+set count [lindex $argv 2]
+set cus {}
+foreach i {1 2} {
+    set cell [get_cells -quiet -hier -filter "NAME == SK_afu_$i || NAME =~ */SK_afu_$i"]
+    if {![llength $cell]} {continue}
+    if {[llength $cell] != 1 || $i != [llength $cus]+1} {error "Unexpected SK_afu_$i: $cell"}
+    lappend cus $cell
 }
-close $fd
+if {![llength $cus] || ($count ne "" && [llength $cus] != $count)} {error "Unexpected CUs: $cus"}
+set parent [get_property PARENT [lindex $cus 0]]
+set suffixes [expr {[llength $cus] == 1 ? {{}} : {1 2}}]
+foreach cu $cus suffix $suffixes {
+    if {[get_property PARENT $cu] ne $parent} {error "CUs in different user regions"}
+    set leaf [get_cells -hier -filter "IS_PRIMITIVE && NAME =~ $cu/* && LOC != \"\" && REF_NAME != GND && REF_NAME != VCC"]
+    # 综合可能消除层次边界上的时钟引脚。直接查询核内触发器使用的时钟。
+    set ff [filter $leaf {REF_NAME =~ FD*}]
+    set clk [get_clocks -of_objects [get_pins -of_objects $ff -filter {REF_PIN_NAME == C}]]
+    if {[llength $clk] != 1} {error "Expected one kernel clock, found $clk"}
+    set fd [open placement${suffix}.txt w]
+    puts $fd "cu=$cu"
+    puts $fd "clock=$clk"
+    puts $fd "period_ns=[get_property PERIOD $clk]"
+    foreach i {2 1} {
+        if {$i == 1 && $suffix eq ""} {continue}
+        set pb [get_pblocks -quiet pblock_dynamic_SLR$i]
+        if {[llength $pb]} {puts $fd "slr${i}_soft=[get_property IS_SOFT $pb]"}
+    }
+    foreach s [get_slrs] {
+        set i [get_property SLR_INDEX $s]
+        set placed [filter $leaf "SLR_INDEX == $i"]
+        puts $fd "slr$i=[llength $placed]"
+    }
+    close $fd
+}
 
 # Vitis 2022.1 的 _vpl_pre_place.tcl 会把 HDPR-5 降为 Warning。
 # 在只读复核的会话中恢复默认严重性，单独检查可重配置区域的资源类型。
@@ -115,7 +134,12 @@ report_timing_summary -check_timing_verbose -delay_type min_max -max_paths 3 -fi
 report_bus_skew -file bus_skew.rpt
 report_utilization -slr -file slr.rpt
 report_utilization -hierarchical -hierarchical_depth 8 -file hierarchy.rpt
-report_utilization -cells $cu -file cu.rpt
+report_utilization -cells $cus -file cu.rpt
+if {[llength $cus] > 1} {
+    foreach cu $cus suffix $suffixes {
+        report_utilization -cells $cu -file cu${suffix}.rpt
+    }
+}
 if {$parent eq ""} {
     report_utilization -file region.rpt
     report_utilization -cells [get_cells memory_subsystem] -file memory.rpt
@@ -129,7 +153,9 @@ set fd [open paths.tsv w]
 puts $fd "path\tslack_ns\tlogic_ns\troute_ns\tstart_clock\tend_clock\tsource\tsink\tstart_slr\tend_slr"
 foreach {delay name} {max setup min hold} {
     path_row $fd $name -delay_type $delay
-    path_row $fd kernel_$name -delay_type $delay -cell $cu
+    foreach cu $cus suffix $suffixes {
+        path_row $fd kernel${suffix}_$name -delay_type $delay -cell $cu
+    }
 }
 foreach {label loads} [crossing_nets] {
     puts "Inter-SLR loads $label: [llength $loads]"
