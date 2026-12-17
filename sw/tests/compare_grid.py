@@ -9,18 +9,8 @@ from statistics import median
 import sys
 
 from board_bench import digest, platform, require, traffic, write_csv
-from grid_bench import PHASES, read_samples, totals, units, validate_link
+from grid_bench import PHASES, read_samples, topology, totals, units, validate_link
 from grid_spec import VECTORS, cases, total
-
-
-def topology(info):
-    ports = units(info)
-    banks = "".join(str(u["bank"]) for u in ports)
-    slrs = "".join(u.get("slr", "SLR2")[-1] for u in ports)
-    if (banks, slrs) == ("21", "21"):
-        return "local"
-    require(banks in ("1", "2", "11", "22", "21") and slrs == "2"*len(ports), "未知的上板拓扑")
-    return "d" + banks
 
 
 def verify(path, record, model):

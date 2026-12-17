@@ -20,16 +20,31 @@ def units(info):
     return info.get("cus", [info])
 
 
+def topology(info):
+    ports = units(info)
+    banks = "".join(str(u["bank"]) for u in ports)
+    slrs = tuple(u["slr"] for u in ports)
+    if banks == "21" and slrs == ("SLR2", "SLR1"):
+        return "local"
+    require(banks in ("1", "2", "11", "22", "21") and slrs == ("SLR2",)*len(ports), "未知的上板拓扑")
+    return "d" + banks
+
+
 def validate_link(info):
-    require(info["shape"] == "8x4" and 1 <= len(units(info)) <= 2 and info["mhz"] > 0
-            and min(info["wns"], info["whs"], info["wpws"]) >= 0
+    ports = units(info)
+    slack = {k: info[k] for k in ("wns", "whs", "wpws")}
+    require(info["shape"] == "8x4" and len(ports) == (2 if "cus" in info else 1) and info["mhz"] > 0
+            and all(v >= 0 for v in slack.values()) and slack == info["vpp_timing"]
             and info["requested_mhz"] == info["mhz"]
-            and all(info[k] == v for k, v in info["vpp_timing"].items()),
+            and len({u["control"] for u in ports}) == len(ports),
             "需要通过完整链接复核、按目标频率运行的 8×4 镜像")
-    for unit in units(info):
+    for i, unit in enumerate(ports, 1):
         bank = unit["bank"]
+        require(unit["name"] == f"SK_afu_{i}" and unit["control"] % 4096 == 0,
+                "CU 名称、顺序或控制地址不符")
         require(bank in (1, 2) and unit["base"] == (4+bank)<<36 and unit["size"] == 16<<30,
-                "DDR 映射与 U250 的 1 MiB 窗口不符")
+                "DDR 基址或容量与 U250 平台不符")
+    topology(info)
 
 
 def check_sample(raw, info, job, model, guard, sample, warmup):
@@ -60,8 +75,10 @@ def check_sample(raw, info, job, model, guard, sample, warmup):
                     "CU 计时或时钟不符")
             check_work(r, program, model)
         else:
-            require(not any(r[k] for k in ("start_ns", "done_ns", "cycles", "retired", "fma_lanes",
-                                            "axi_rd_txn", "axi_wr_txn")), "计入了空闲 CU")
+            # 只有公共计时、固定参数和整窗保护检查的 DMA 量可以非零。
+            common = {"size", "block_words", "guard", "sample", "cu", "group", "bo_address",
+                      "h2d_bytes", "d2h_bytes", "e2e_ns", *PHASES}
+            require(not any(v for k, v in r.items() if k not in common), "计入了空闲 CU")
         rows.append(r)
     require(sum(r["words"] for r in rows) == total(program, n), "总工作量不符")
     if len(rows) == 2 and all(r["grid"] for r in rows):
