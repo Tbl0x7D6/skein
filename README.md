@@ -34,6 +34,10 @@ R6 [允许不同 warp 的 L1 缺失重叠](docs/plan.md#r6-验收记录)，默�
 [变频对照](docs/plan.md#核频提高三分之一能快多少)中，同一程序的核内吞吐提高
 29.6%，普通向量加则提高 14.7%。另两种形状只做了 150 MHz 的完整平台实测。
 
+[R8](docs/plan.md#r8-多核与多通道)在链接时放入两个 8×4 计算单元。主机按完整 block
+[划分任务](docs/design.md#561-多个-cu-之间怎样分工)，每个 CU 有独立的缓存和 1 MiB 窗口。
+可分别测量两核共享一条 DDR、使用两条 DDR 和调整跨区放置的影响。
+
 ## 快速上手
 
 本地回归使用 GNU Make、Bash、Rust/Cargo、Verilator、C++17、Python 3.8 以上、
@@ -64,12 +68,14 @@ make bench-8x4                                                   # 8×4，同样
 make -j3 bench-shapes                                            # 三种形状共 240 组计时、25 组随机输入
 make -j3 bench-layout                                            # 分开测量 A、B 读入、C 写出分工和共享读调度的收益
 make -j3 board-check                                             # 包含 bench-shapes 和 bench-layout，无需 XRT 和板卡
+make grid-check                                                  # 单双核分工、尾块、BO 边界、脏行替换和板测检查器，无需板卡
 python3 sw/tests/replay_board.py build docs/r7/board.csv build/replay-r7  # 用 R7 板测重放 RTL，需先做 board-check
 make -j4 regress                                                # Rust、RTL lint、对拍、协议、形状、取指、访存、基准和构建检查
 ```
 
 完整的打包、链接、板测命令见[工程手册 §2.8](docs/practice.md#28-单核选型与复测)。
 用同一份 `.xo` 比较 150 MHz 和 200 MHz 见[工程手册 §2.12](docs/practice.md#212-固定形状比较核频)。
+单核和双核的固定工作量比较见[工程手册 §2.13](docs/practice.md#213-双核分工与多通道复测)。
 下面以 R7 的 8×4、SLR2、DDR[2] 同频实验为例。先在 Vitis 2022.1 环境中链接，
 再按手册将已检查的镜像、清单和对拍过的输入放到板卡机。每次复测都用新的结果目录。
 
@@ -106,6 +112,9 @@ python3 sw/tests/board_bench.py build/u250-r7/8x4-d2 build build/board-schedule/
 [每个 warp 独占一行的版本](cases/kernels/vecadd/lines.s)。再对照 `build/mshr/1/lines.csv`
 和 `build/mshr/4/lines.csv` 的 `ar`、`r`、`pending` 列，数一数[第一笔数据回来前还能发几笔读](docs/practice.md#193-怎样量出真实在途数)。
 同样的办法也能解释[为什么矩阵乘少执行一万条指令，周期几乎没变](docs/practice.md#210-让每个-warp-独占缓存行)。
+
+执行 `make grid-check` 后，用 `build/grid/lines/report.csv` 对照相同输入、不同分块的向量加。
+读写行数完全一样时，为什么多跑一个 block 还能更快？可以从[一次写回阻塞下一笔读](docs/design.md#821-一样的流量为什么耗时不同)开始看。
 
 `make rtl-sim` 默认对拍 52 个用例。测试台通过 AXI-Lite 写入程序和参数、启动、
 轮询完成并读回状态。每项结果的 `cycles` 包含轮询开销。加 `--stats` 可看核内

@@ -1502,17 +1502,20 @@ python3 sw/tests/replay_board.py build docs/r7/schedule.csv build/replay-schedul
 ### 分块和单核对照
 
 `6686807` 和 `acb2ff0` 共用[一个设备和按名称选择的 CU](../sw/runtime/skein_device.h)。
-沿用 R7 的 8×4、4 项缺失记录和 200 MHz 目标。新的[分块主机](../sw/runtime/skein_grid.h)
+沿用 R7 的 8×4、4 项缺失记录和 150、200 MHz 两档核频。[分块主机](../sw/runtime/skein_grid.h)
 按整块切分，全局块号为 `ARG1 + BID`，各 CU 都用本地 `BID` 算 BO 偏移。
-当总工作量只有一块时，CU2 保持空闲。单个向量块有 4096 个字，最后不足一行由谓词
-保护。8193 个字分成 4096 和 4097 个字，避免把两个满块都交给 CU1。
+并行模式下只有一块时，CU2 保持空闲。向量块长是 16 个字的正整数倍，最后不足一行
+由谓词保护。每块 4096 个字时，8193 个字分成 4096 和 4097 个字，避免把两个满块
+都交给 CU1。见[地址计算示例](design.md#561-多个-cu-之间怎样分工)。
 
-- `make grid-check` 检查 163,840 种向量长度、块号和 BO 边界。每个 CU 的程序单独跑
-  黄金模型和 RTL，0 / 20 / 80 拍额外等待共 84 项。两核争用需要实测。
+- `7c37429` 和 `5b349b6` 让 18 种块长共用相同的向量指令。`make grid-check` 检查
+  4 种块长各 163,840 种向量长度、块号和 BO 边界。每个 CU 的程序单独跑黄金模型和 RTL，
+  0 / 20 / 80 拍额外等待各 60 / 67 / 60 项，另有 [20 组逐行检查](r8/lines.csv)。
+  实际读写行数相同时，块长也会改变[运行中发生的脏行驱逐](design.md#821-一样的流量为什么耗时不同)。
 - `--guard` 检查每一份完整的 1 MiB BO，包括输入、空隙、输出行尾、未参与计算的 CU。
   单 CU 在 DDR[1]、DDR[2] 上均已跑通，包括 255 个块的编号检查、写到窗口最后一字的
   20 组矩阵乘与 81,920 字向量加。扩大总量时保持每个核内窗口、主机 BO 均为 1 MiB。
-- 四份[双 CU 配置](../syn/u250/)保持相同的核与频率目标，分别用 DDR[1]+[1]、
+- 四份[双 CU 配置](practice.md#213-双核分工与多通道复测)保持相同的核与频率目标，分别用 DDR[1]+[1]、
   DDR[2]+[2]、DDR[2]+[1]，最后一份只把连 DDR[1] 的 CU2 从 SLR2 调到 SLR1。
   完成布线后再核对物理位置、控制及数据路径和实际运行频率。
 
@@ -1527,7 +1530,7 @@ python3 sw/tests/replay_board.py build docs/r7/schedule.csv build/replay-schedul
 
 在仓库根目录运行。默认配置的 `make regress` 包含 Rust 格式检查、Clippy、测试、
 RTL lint、寄存器堆单元测试、双仿真器对拍、协议注错、三种形状、逐拍发射和访存、
-三种形状的固定工作量基准、板测检查器、1 / 2 / 4 项缺失对照和构建脚本检查。
+三种形状的固定工作量基准、板测检查器、单核与双核分工、1 / 2 / 4 项缺失对照和构建脚本检查。
 `make m5`、`make lsu-xsim`、`make synth`、`make impl` 以及上板步骤单独运行。
 
 ```bash
@@ -1537,6 +1540,7 @@ make lsu         # 包含 make bench
 make mshr        # 各深度独立编译，不用改 SK_config.vh
 make shapes
 make board-check # 包含 bench-shapes、bench-layout 和板测检查器测试
+make grid-check  # 单双核分块对拍、保护区、逐行重放和计时检查
 make regfile
 make wave CASE=cases/directed/regfile.toml
 cargo run --quiet --manifest-path tools/Cargo.toml --bin skein-run -- \

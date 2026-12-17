@@ -844,3 +844,128 @@ python3 sw/tests/compare_board.py build "$out/clocks.csv" "$out"/r*/* --clock-pa
 每档的轮数和采样条件一致。汇总按 bank、程序、线程数分别配对，基准为这组的低频版本。
 核内加速比等于低频运行时间除以高频运行时间，先用各自的周期数除以各自的 MHz。
 端到端加速比直接使用主机时间。只看周期比会漏掉每拍时长的变化。
+
+### 2.13 双核分工与多通道复测
+
+**先在开发机验算。** 运行 `make grid-check build-check`。无需板卡，也无需 XRT。
+[分块测试](../tb/test_grid.cpp)在四种块长下逐一枚举 1 到 163,840 字的向量，核对所有整块
+切点中较忙 CU 的字数是否最小。[用例生成器](../cases/bench/grid/run.py)把每份非空分工
+单独交给黄金模型和一个 8×4 RTL 实例，另外逐字核对数学结果。CU1 用
+`0x50fffff000` 作模拟基址，访问 A 的第一个字就会从地址低 32 位向高位进位。
+双核竞争同一个互连的影响留给实板测量。
+
+- `build/grid/{bid,vec,batch,rows}.bin` 是上板程序。`report.json` 记录程序摘要、满块和各种
+  尾块的固定计数。调度重发、等待和周期随延迟变化，不能当作固定计数。
+- [逐行检查](../tb/test_grid_lines.py)还会给 RTL 测试台传 `--dump-lines`，保存 L1 接收的
+  请求、AXI 握手和块号。尝试在 `build/grid/lines/4096-56000-20.csv` 搜 360448 和
+  720896，跟踪[一笔替换读](design.md#821-一样的流量为什么耗时不同)。
+- 板卡机只需要四份程序和清单，不用复制用于调试的 RTL 输入和快照。
+
+**打包和布线。** 沿用 §2.8 的环境，每份镜像只传入一次 `.xo`。`nk` 控制实例数量，
+`slr` 控制放置区域，`sp` 控制 AXI 主口接到哪条 DDR。下表中数字按 CU1、CU2 的顺序写。
+
+| 报告名 | SLR | DDR | 与哪一项比 | 要观察的差别 |
+|---|---|---|---|---|
+| d1、d2 | 2 | 1 或 2 | 相互比较 | 同一个单核换通道 |
+| [d11](../syn/u250/link_dual_11.cfg) | 2、2 | 1、1 | d1 | 两核先在 SLR2 汇合，再跨区 |
+| [d22](../syn/u250/link_dual_22.cfg) | 2、2 | 2、2 | d2 | 两核共享本区的 DDR |
+| [d21](../syn/u250/link_dual_21.cfg) | 2、2 | 2、1 | d22 | 只把 CU2 分到另一条 DDR |
+| [local](../syn/u250/link_dual_local.cfg) | 2、1 | 2、1 | d21 | 只把 CU2 移到它使用的 DDR 所在区域 |
+
+以下 Bash 命令在新目录中重新构建。已有 §2.8 和 §2.12 产物时可复用同一份
+`.xo` 和这四次单核链接，按下列名字放置，重新运行 `check_link.py`。初次只比较
+一个频率时，保留 d1、d2、d22 和 d21 即可，板测时也要相应调整镜像顺序。
+
+```bash
+set -euo pipefail
+unset XILINX_XRT
+base="$PWD/build/u250-r8"
+./syn/u250/build_xo.sh "$base/8x4" --shape 8x4
+export XO="$base/8x4/SK_afu.xo" FOREGROUND=1
+mkdir "$base/links"
+for mhz in 150 200; do
+    for tag in 8x4-d1 8x4-d2 dual-11 dual-22 dual-21 dual-local; do
+        case $tag in
+            8x4-d1) cfg=link_slr2 ;;
+            8x4-d2) cfg=link_slr2_ddr2 ;;
+            dual-*) cfg=link_dual_${tag#dual-} ;;
+        esac
+        out="$base/links/$tag-$mhz"
+        KERNEL_FREQ=$mhz ./syn/u250/build_xclbin_alt.sh "$out" "syn/u250/$cfg.cfg" \
+            --save-temps --vivado.synth.jobs 3 --vivado.impl.jobs 1
+        python3 syn/u250/check_link.py "$out"
+    done
+done
+python3 syn/u250/report_grid.py "$base/physical" "$base"/links/*/
+```
+
+在 `audit/placement1.txt`、`placement2.txt` 核对每个 CU 的时钟和放置。
+从 `IP_LAYOUT` 中的核名查控制地址，不能把较低地址一律当作 CU1。举例来说，
+local 的 CU2 在 `0x1010000`，CU1 在 `0x1410000`。数据通路再从 `ulp.bd` 的
+`S04_AXI`、`S05_AXI` 追进内存子系统的 BD，确认中间有没有汇合。
+`physical/links.csv` 汇总 CU、用户分区、内存子系统和整卡资源，以及 SLL 和跨区信号。
+`physical/paths.csv` 按时序组列出最差的建立和保持路径。在 `kernel1_setup`、
+`kernel2_setup` 看核相关路径，`setup` 可能落在静态平台。
+
+**板卡机。** 使用同版本的 `sw/runtime` 和 `sw/tests`。复制 `build/grid` 下的四个
+`.bin` 和 `report.json`，以及 `build/u250-r8/links/<镜像名>/` 下的 `skein.xclbin` 与
+`audit/manifest.json`，保留目录层次。按 §2.2、§2.6 确认 XDMA shell 和 DDR 状态正常，
+检查板卡空闲，在板卡机本地执行 `./sw/runtime/build.sh`。本实验固定在逻辑 CPU 6。
+先用一个例子跟踪[分工](design.md#561-多个-cu-之间怎样分工)。
+
+```bash
+links=build/u250-r8/links
+./sw/runtime/skein_grid --xclbin "$links/dual-21-200/skein.xclbin" --banks 21 \
+    --program vec --image build/grid/vec.bin --size 8193 --block-words 4096 \
+    --mode parallel --guard --repeat 2 --csv build/grid-tail.csv
+```
+
+每次启动会写两行 CSV。先看 `cu,group,bo_address`，再看 `first,grid,offset,words`。
+两次启动次序相反，计算相同的输出。单独执行主机程序时需要显式给 `--banks`，
+[整组板测](../sw/tests/grid_bench.py)会从审计清单读取它。以下命令把整窗检查和计时分开。
+每个镜像轮流占据六种测量位置，奇偶轮对调频率次序和用例次序。
+
+```bash
+set -euo pipefail
+links=build/u250-r8/links
+out=build/board-r8
+mkdir "$out"
+images=(8x4-d1 8x4-d2 dual-11 dual-22 dual-21 dual-local)
+for tag in "${images[@]}"; do
+    for mhz in 150 200; do
+        image=$tag-$mhz
+        taskset -c 6 python3 sw/tests/grid_bench.py "$links/$image" build/grid "$out/guard/$image" --guard
+    done
+done
+for r in {0..5}; do
+    freqs=(150 200)
+    extra=()
+    if (( r % 2 )); then freqs=(200 150); extra=(--reverse); fi
+    for j in 0 1 5 2 4 3; do
+        for mhz in "${freqs[@]}"; do
+            image=${images[(r+j)%6]}-$mhz
+            taskset -c 6 python3 sw/tests/grid_bench.py "$links/$image" build/grid "$out/r$r/$image" \
+                --warmup 5 --repeat 50 "${extra[@]}"
+        done
+    done
+done
+python3 sw/tests/compare_grid.py build/grid "$out/report" "$out"/guard/*/ "$out"/r*/*/
+```
+
+[汇总脚本](../sw/tests/compare_grid.py)重读每一轮的原始数据，校验摘要、时钟、控制地址、
+BO 窗口、每个样本的分工与计数，以及包含预热的主机 DMA 字节数。
+`guards.csv` 留下每项边界测试首个样本的分工。`runs.csv` 记录各轮设置、任务数和摘要。
+`cores.csv` 分 CU 记录性能计数。`board.csv` 中一个任务只有一行，公共时间只计一次。
+
+- `run_ns` 从主机发出第一个 start 前计到最后一个 done 返回。`e2e_ns` 还包括 H2D、
+  参数配置、检查状态和 D2H。两者均不含装载镜像、写 IMEM、CPU 参考计算、校验和读取
+  性能计数器。各列独立取中位数，逐样本才满足分项之和等于总时间。
+- `one`、`two` 是指定一颗核做完整任务。`serial` 和 `parallel` 共用相同的分工，
+  前者等第一颗完成才启动另一颗。用它们区分分块改变本身与并发执行的影响。
+- 两个核的活动区间都在 `run_ns` 内。按标称时钟折算，两段长度之和减去这个外框，
+  最少为零，得到 `overlap_min_ns`。除以较短一段的时长得到 `overlap_fraction`。
+  这两个量是重叠下界，不能从软件轮询时间精确还原两颗核的启动拍。
+- `d1_GB_s` 和 `d2_GB_s` 按各通道所接 CU 的 AXI 读写事务总数乘 64 B，除以同一个
+  `run_ns`。它统计 CU 接口的有效载荷，含 C 的写分配，未测量 DDR 引脚利用率。
+  `rd_cycles` 是平均读在途周期，`rd_mean` 只在至少有一笔读在途的拍上求平均并发数，
+  `rd_all_cycles` 则把整个任务的空拍也算入分母。
