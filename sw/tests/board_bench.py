@@ -170,7 +170,8 @@ def traffic(before, after, rows, launches):
 def run(args):
     info = json.loads((args.link / "audit/manifest.json").read_text())
     image = args.link / "skein.xclbin"
-    require(info["wns"] >= 0 and info["whs"] >= 0 and info["mhz"] > 0 and digest(image) == info["xclbin_sha256"],
+    require(min(info["wns"], info["whs"], info["wpws"]) >= 0 and info["mhz"] > 0
+            and digest(image) == info["xclbin_sha256"],
             "镜像哈希或时序未通过")
     cases = list(programs(args.build, info["shape"], args.suite))
     out = args.out

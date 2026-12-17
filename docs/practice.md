@@ -787,3 +787,53 @@ done
 复测时使用与 §2.10 相同的文件，给 `board_bench.py`、`compare_board.py` 加
 `--schedule`。本组只运行普通向量加、`layout_both`、`layout_sched`。单独建目录，
 避免把两批的 `layout_both` 当成同一批样本。
+
+### 2.12 固定形状比较核频
+
+保持 8×4 的四个 warp、同一份 `.xo` 和程序不变。先按 §2.8 生成两个 150 MHz 镜像。
+在编译机上沿用原先的 `SK_afu.xo`，换输出目录请求 200 MHz。每次都要检查最终时序和
+`DATA_CLK`。两次链接会各自重新布局布线，核和互连的 LUT 数也可能变化。
+
+```bash
+set -euo pipefail
+unset XILINX_XRT
+base="$PWD/build/u250-r7"
+export XO="$base/8x4/SK_afu.xo" FOREGROUND=1 KERNEL_FREQ=200
+for bank in 1 2; do
+    out="$base/8x4-d$bank-200"
+    cfg=syn/u250/link_slr2.cfg
+    if [[ $bank == 2 ]]; then cfg=syn/u250/link_slr2_ddr2.cfg; fi
+    ./syn/u250/build_xclbin_alt.sh "$out" "$cfg" --save-temps \
+        --vivado.synth.jobs 3 --vivado.impl.jobs 1
+    python3 syn/u250/check_link.py "$out"
+done
+```
+
+按 §2.8 和 §2.10 准备板卡机的文件，另复制高频镜像、审计清单和
+[汇总脚本](../sw/tests/compare_board.py)。确认板卡空闲。示例在 Bash 下重测调度实验，
+无频率后缀的两个目录对应 §2.8 的 150 MHz 镜像。实测固定在逻辑 CPU 6，复测时按机器
+选择空闲 CPU。每轮都重新加载两档频率的镜像，不借用同频选型的旧样本。
+
+```bash
+set -euo pipefail
+out=build/board-clocks
+mkdir "$out"
+for run in 1 2 3; do
+    case $run in
+        1) order=(d1 d1-200 d2 d2-200) ;;
+        2) order=(d2-200 d2 d1-200 d1) ;;
+        3) order=(d2 d1 d1-200 d2-200) ;;
+    esac
+    for tag in "${order[@]}"; do
+        taskset -c 6 python3 sw/tests/board_bench.py "build/u250-r7/8x4-$tag" build \
+            "$out/r$run/8x4-$tag" --schedule
+    done
+done
+python3 sw/tests/compare_board.py build "$out/clocks.csv" "$out"/r*/* --clock-pair --schedule
+```
+
+复测主实验时换新目录，两条 Python 命令都去掉 `--schedule`。只有汇总需要
+`--clock-pair`。允许单独测一个 bank，要求实验中每个 bank 都有相同的两档实际频率，
+每档的轮数和采样条件一致。汇总按 bank、程序、线程数分别配对，基准为这组的低频版本。
+核内加速比等于低频运行时间除以高频运行时间，先用各自的周期数除以各自的 MHz。
+端到端加速比直接使用主机时间。只看周期比会漏掉每拍时长的变化。

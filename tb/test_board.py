@@ -7,7 +7,37 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sw/tests"))
 from board_bench import check, programs, summarize, traffic
+from compare_board import CONFIGS, add_speedups, check_groups
 from replay_board import delays, simulate
+
+
+def check_comparisons():
+    shapes = {(b, s, 150): 3 for b, s in CONFIGS}
+    pair = {(b, "8x4", f): 3 for b in (1, 2) for f in (150, 200)}
+    check_groups(shapes, False)
+    check_groups(pair, True)
+    missing = pair.copy()
+    del missing[2, "8x4", 150]
+    for counts, paired in ((shapes, True), (pair, False), (missing, True),
+                           ({**shapes, (1, "4x4", 200): 3}, False), ({**pair, (1, "8x4", 150): 2}, True)):
+        try:
+            check_groups(counts, paired)
+        except ValueError:
+            continue
+        raise ValueError("未拒绝不完整或混合频率的板测分组")
+
+    # 高频时多花 1/9 的周期，150 → 200 MHz 仍可提速 20%。乱序输入，混入另一线程数。
+    rows = [dict(bank=2, shape="8x4", program="test", threads=t, mhz=f, cycles=c, e2e_us=e, cu_lut=u)
+            for t, f, c, e, u in ((32, 200, 1000, 10, 120), (16, 150, 1800, 15, 100),
+                                   (32, 150, 900, 11, 100), (16, 200, 2400, 15, 120))]
+    add_speedups(rows, True)
+    if ([r["speedup"] for r in rows] != [1.2, 1, 1, 1]
+            or rows[0]["e2e_speedup"] != 1.1 or rows[0]["relative_work_per_lut"] != 1):
+        raise ValueError("变频加速比没有按同线程数、实际时间和 LUT 配对")
+    same_clock = [rows[2], dict(rows[1], shape="4x4")]
+    add_speedups(same_clock, False)
+    if [r["speedup"] for r in same_clock] != [2, 1]:
+        raise ValueError("同频时应使用 4×4 的时间作为基准")
 
 
 def check_delays(build):
@@ -72,6 +102,7 @@ def check_samples(build, suite, program_count):
 
 
 if __name__ == "__main__":
+    check_comparisons()
     for suite, n in (("main", 8), ("layout", 6), ("schedule", 3)):
         check_samples(Path(sys.argv[1]), suite, n)
     check_delays(Path(sys.argv[1]))
