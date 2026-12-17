@@ -4,7 +4,9 @@ set_param general.maxThreads 4
 open_checkpoint [lindex $argv 0]
 
 proc slr {pin} {
-    return [get_property SLR_INDEX [get_cells -of_objects $pin]]
+    set cell [get_cells -quiet -of_objects $pin]
+    if {![llength $cell]} {return ""}
+    return [get_property SLR_INDEX $cell]
 }
 
 proc path_row {fd label args} {
@@ -16,7 +18,7 @@ proc path_row {fd label args} {
     set end [get_property ENDPOINT_PIN $p]
     puts $fd [join [list $label [get_property SLACK $p] [get_property DATAPATH_LOGIC_DELAY $p] \
         [get_property DATAPATH_NET_DELAY $p] [get_property STARTPOINT_CLOCK $p] \
-        [get_property ENDPOINT_CLOCK $p] $start $end] "\t"]
+        [get_property ENDPOINT_CLOCK $p] $start $end [slr $start] [slr $end]] "\t"]
     flush $fd
 }
 
@@ -40,23 +42,36 @@ proc crossing_nets {} {
     }
     set fd [open crossings.tsv w]
     puts $fd "from\tto\tnet\tsource\tsink"
-    set result {}
+    set crossing {}
+    set memory {}
+    set s01 {}
     foreach name [lsort [array names cross]] {
         set n [get_nets [list $name]]
         set driver [get_pins -quiet -leaf -of_objects $n -filter {DIRECTION == OUT}]
         if {[llength $driver] != 1} {continue}
         set from [slr $driver]
-        set visited [list $from]
+        if {$from eq ""} {continue}
+        set visited {}
         foreach load [get_pins -quiet -leaf -of_objects $n -filter {DIRECTION == IN}] {
             set to [slr $load]
-            if {$to eq "" || $to in $visited} {continue}
+            if {$to eq "" || $to eq $from} {continue}
+            # 同一张网还可能有本地负载。时序只经跨区的输入引脚，不能直接用整张网。
+            lappend crossing $load
+            if {[regexp {(^|/)(memory_subsystem|SK_afu_1)/} $driver] ||
+                [regexp {(^|/)(memory_subsystem|SK_afu_1)/} $load]} {
+                lappend memory $load
+                # 两种 BD 的 SmartConnect 都把 CU 接在 S01，主机接在 S00。
+                if {[regexp {/interconnect_(m00_axi_mem00|ddr4_mem01)/inst/s01_} "$driver $load"]} {
+                    lappend s01 $load
+                }
+            }
+            if {$to in $visited} {continue}
             puts $fd [join [list $from $to $name $driver $load] "\t"]
             lappend visited $to
         }
-        if {[llength $visited] > 1} {lappend result $name}
     }
     close $fd
-    return $result
+    return [list crossing $crossing memory_or_cu $memory s01 $s01]
 }
 
 set cu [get_cells -hier -filter {NAME == SK_afu_1 || NAME =~ */SK_afu_1}]
@@ -90,6 +105,8 @@ if {![get_property IS_ENABLED $rule] || [get_property SEVERITY $rule] ne "Error"
 report_drc -checks $rule -file hdpr5.rpt
 report_route_status -file route.rpt
 report_timing_summary -delay_type min_max -max_paths 3 -file timing.rpt
+# 平台的 set_bus_skew 约束独立于建立、保持和脉宽汇总。
+report_bus_skew -file bus_skew.rpt
 report_utilization -slr -file slr.rpt
 report_utilization -hierarchical -hierarchical_depth 8 -file hierarchy.rpt
 report_utilization -cells $cu -file cu.rpt
@@ -103,25 +120,18 @@ if {$parent eq ""} {
 report_design_analysis -congestion -min_congestion_level 3 -file congestion.rpt
 
 set fd [open paths.tsv w]
-puts $fd "path\tslack_ns\tlogic_ns\troute_ns\tstart_clock\tend_clock\tsource\tsink"
+puts $fd "path\tslack_ns\tlogic_ns\troute_ns\tstart_clock\tend_clock\tsource\tsink\tstart_slr\tend_slr"
 foreach {delay name} {max setup min hold} {
     path_row $fd $name -delay_type $delay
     path_row $fd kernel_$name -delay_type $delay -cell $cu
 }
-set cross [crossing_nets]
-puts "Inter-SLR signals with placed drivers and loads: [llength $cross]"
-if {[llength $cross]} {
-    set memory {}
-    foreach name $cross {
-        if {[regexp {(^|/)(memory_subsystem|SK_afu_1)/} $name]} {lappend memory $name}
-    }
-    foreach {label nets} [list crossing $cross memory_or_cu $memory] {
-        if {![llength $nets]} {continue}
-        set group [get_nets $nets]
-        path_row $fd ${label}_setup -delay_type max -through $group
-        path_row $fd ${label}_hold -delay_type min -through $group
-        report_timing -through $group -max_paths 10 -file $label.rpt
-    }
+foreach {label loads} [crossing_nets] {
+    puts "Inter-SLR loads $label: [llength $loads]"
+    if {![llength $loads]} {continue}
+    set group [get_pins $loads]
+    path_row $fd ${label}_setup -delay_type max -through $group
+    path_row $fd ${label}_hold -delay_type min -through $group
+    report_timing -through $group -max_paths 10 -file $label.rpt
 }
 close $fd
 exit

@@ -563,16 +563,18 @@ done
 |---|---|
 | `placement.txt`、`cu.rpt`、`memory.rpt`、`region.rpt` | CU 放在哪，分别用了多少资源？用户分区统计包含核和内存子系统。 |
 | `hdpr5.rpt` | 可重配置区域是否只使用允许的资源类型？Vitis 2022.1 的 `_vpl_pre_place.tcl` 会调低这条规则的严重级别。复核会话恢复默认级别，要求零违例。 |
-| `timing.rpt`、`paths.tsv`、`route.rpt` | 全设计是否满足建立、保持和脉宽约束？最慢路径从哪个时钟到哪个时钟？可布线的网是否全部布完？ |
+| `timing.rpt`、`bus_skew.rpt`、`paths.tsv`、`route.rpt` | 全设计是否满足建立、保持、脉宽和总线偏斜约束？最慢路径两端是什么时钟，在哪个 SLR？可布线的网是否全部布完？ |
 | `slr.rpt`、`congestion.rpt` | 各边界的 SLL 用量、布局结束和布线开始时的拥塞窗口分别是多少？ |
-| `crossings.tsv`、`crossing.rpt`、`memory_or_cu.rpt` | 哪条信号跨区？它的物理驱动、负载和相关时序路径在哪里？有对应跨区网才有后两种报告。 |
+| `crossings.tsv`、`crossing.rpt`、`memory_or_cu.rpt`、`s01.rpt` | 哪条信号跨区？它的物理驱动、负载和时序路径在哪里？各组有跨区负载时才会生成对应的时序报告。 |
 | `manifest.json` | 哪个 `.xo`、BD、DCP、部分位流和 `.xclbin` 对应本次结果？文件中保留 SHA-256、UUID、实际频率、bank、资源和时序。 |
 
 `crossings.tsv` 只计有放置原语作为驱动和负载的信号。先按 `PARENT` 合并层次分段，
 再按源和目的的 `SLR_INDEX` 取每张网、每个目的区的一对引脚。全局时钟、固定 shell
 边界、未放置的黑盒引脚和穿越多道边界的连接都会使该口径与 `slr.rpt` 的物理 SLL 数有差异。
-用层次名和 BD 连线区分主机流量、CU 请求、共享的返回通路。拥塞级别描述的是某个阶段
-的窗口，最终有无未布通的网看 `route.rpt`。
+一张网可以同时有本地和跨区负载。时序分析用所有跨区负载的输入引脚做 `-through` 筛选，
+避免查到这张网上留在本地的分支。用内存子系统的 BD 确认 SmartConnect 的 S00 接主机，
+S01 接 CU。`s01.rpt` 只查跨区驱动或负载接到 S01 内部级的路径，不含纯主机路径和
+共用输出级内部的路径。拥塞级别描述的是某个阶段的窗口，最终有无未布通的网看 `route.rpt`。
 
 **测试程序**　用同一提交在有 Verilator 和 Cargo 的机器上执行 `make -j3 board-check`。
 它会跑 `make bench-shapes`，再用 RTL 计数和人为错误测试检查器。若需跨机器复测，

@@ -110,6 +110,16 @@ def check_bd(path, info):
     return active["address_block"]
 
 
+def check_interconnect(path, bank):
+    design = json.loads(path.read_text())["design"]
+    nets = design["components"]["interconnect"]["interface_nets"].values()
+    ports = [set(n["interface_ports"]) for n in nets]
+    target = "interconnect_m00_axi_mem00" if bank == 1 else "interconnect_ddr4_mem01"
+    require({"S04_AXI", "vip_s04_axi/S_AXI"} in ports and {"vip_s04_axi/M_AXI", target+"/S01_AXI"} in ports
+            and {f"vip_s0{bank}_axi/M_AXI", target+"/S00_AXI"} in ports,
+            "内存子系统中的 CU 和主机端口与跨区时序分组不符")
+
+
 def resources(path):
     text = path.read_text()
     labels = dict(lut="CLB LUTs", lutram="LUT as Distributed RAM", ff="Register as Flip Flop",
@@ -129,6 +139,10 @@ def physical(out):
     dfx = (out / "hdpr5.rpt").read_text()
     require(re.search(r"Checks:\s+HDPR-5\b", dfx) and re.search(r"Violations found:\s+0\b", dfx),
             "可重配置区域的 HDPR-5 复核未通过")
+    skew = (out / "bus_skew.rpt").read_text()
+    margins = [float(v) for v in re.findall(r"Slack \(MET\)\s*:\s*([-0-9.]+)ns", skew)]
+    require("VIOLATED" not in skew and (margins or "No bus skew constraints" in skew),
+            "总线偏斜约束未通过或报告不完整")
     slack = timing(out / "timing.rpt")
     with (out / "paths.tsv").open() as src:
         paths = {r["path"]: r for r in csv.DictReader(src, delimiter="\t")}
@@ -141,10 +155,10 @@ def physical(out):
     require(routed == total > 0 and re.search(r"nets with routing errors\.+\s*:\s+0\s*:", route),
             "布线未完成或存在错误")
     placement = dict(s.split("=", 1) for s in (out / "placement.txt").read_text().splitlines())
-    require(int(placement["slr2"]) > sum(int(placement[f"slr{i}"]) for i in (0, 1, 3)),
-            "CU 的主要逻辑未放在 SLR2")
+    require(int(placement["slr2"]) > 0 and all(int(placement[f"slr{i}"]) == 0 for i in (0, 1, 3)),
+            "有 CU 原语放在 SLR2 之外，或未找到已放置的核")
     area = {cell: resources(out / f"{cell}.rpt") for cell in ("cu", "region", "memory")}
-    return dict(**slack, placement=placement, area=area)
+    return dict(**slack, bus_skew_slack_ns=min(margins, default=None), placement=placement, area=area)
 
 
 def audit(link, checkpoint, out):
@@ -161,6 +175,9 @@ def audit(link, checkpoint, out):
             "xclbin 没有引用该 SHA-256 的 .xo")
     (bd,) = project.glob("*.srcs/my_rm/bd/ulp/ulp.bd")
     info["address_block"] = check_bd(bd, info)
+    (memory,) = project.glob("*.gen/my_rm/bd/ulp/ip/ulp_memory_subsystem_0/bd_0/*.bd")
+    check_interconnect(memory, info["bank"])
+    info["memory_bd_sha256"] = digest(memory)
     reports = link / "_x/reports/link/imp"
     final = reports / "impl_1_hw_bb_locked_timing_summary_routed.rpt"
     info["vpp_timing"] = timing(final)
