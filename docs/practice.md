@@ -562,6 +562,7 @@ done
 | 文件 | 用它回答的问题 |
 |---|---|
 | `placement.txt`、`cu.rpt`、`memory.rpt`、`region.rpt` | CU 放在哪，分别用了多少资源？用户分区统计包含核和内存子系统。 |
+| `hdpr5.rpt` | 可重配置区域是否只使用允许的资源类型？Vitis 2022.1 的 `_vpl_pre_place.tcl` 会调低这条规则的严重级别。复核会话恢复默认级别，要求零违例。 |
 | `timing.rpt`、`paths.tsv`、`route.rpt` | 全设计是否满足建立、保持和脉宽约束？最慢路径从哪个时钟到哪个时钟？可布线的网是否全部布完？ |
 | `slr.rpt`、`congestion.rpt` | 各边界的 SLL 用量、布局结束和布线开始时的拥塞窗口分别是多少？ |
 | `crossings.tsv`、`crossing.rpt`、`memory_or_cu.rpt` | 哪条信号跨区？它的物理驱动、负载和相关时序路径在哪里？有对应跨区网才有后两种报告。 |

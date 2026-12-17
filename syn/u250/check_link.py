@@ -126,6 +126,9 @@ def timing(path):
 
 
 def physical(out):
+    dfx = (out / "hdpr5.rpt").read_text()
+    require(re.search(r"Checks:\s+HDPR-5\b", dfx) and re.search(r"Violations found:\s+0\b", dfx),
+            "可重配置区域的 HDPR-5 复核未通过")
     slack = timing(out / "timing.rpt")
     with (out / "paths.tsv").open() as src:
         paths = {r["path"]: r for r in csv.DictReader(src, delimiter="\t")}

@@ -71,6 +71,8 @@ set fd [open placement.txt w]
 puts $fd "cu=$cu"
 puts $fd "clock=$clk"
 puts $fd "period_ns=[get_property PERIOD $clk]"
+set pb [get_pblocks -quiet pblock_dynamic_SLR2]
+if {[llength $pb]} {puts $fd "slr2_soft=[get_property IS_SOFT $pb]"}
 foreach s [get_slrs] {
     set i [get_property SLR_INDEX $s]
     set placed [filter $leaf "SLR_INDEX == $i"]
@@ -78,6 +80,14 @@ foreach s [get_slrs] {
 }
 close $fd
 
+# Vitis 2022.1 的 _vpl_pre_place.tcl 会把 HDPR-5 降为 Warning。
+# 在只读复核的会话中恢复默认严重性，单独检查可重配置区域的资源类型。
+set rule [get_drc_checks HDPR-5]
+reset_property SEVERITY $rule
+if {![get_property IS_ENABLED $rule] || [get_property SEVERITY $rule] ne "Error"} {
+    error "HDPR-5 unavailable"
+}
+report_drc -checks $rule -file hdpr5.rpt
 report_route_status -file route.rpt
 report_timing_summary -delay_type min_max -max_paths 3 -file timing.rpt
 report_utilization -slr -file slr.rpt
