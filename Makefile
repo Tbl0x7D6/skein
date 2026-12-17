@@ -30,12 +30,14 @@ TB_TOP   ?= tb_top
 RTL_TB   := $(BUILD)/obj_core/tb_core
 RTL_TB_TRACE := $(BUILD)/obj_core_trace/tb_core_trace
 EXTRA_SHAPES := 4x8 8x4
+EXTRA_BENCH := $(addprefix bench-,$(EXTRA_SHAPES))
 CASES    ?= cases
 CASE     ?=
 WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
 .PHONY: help asm sim test lint rtl-lint rtl-sim regfile lsu protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare regress clean
-.PHONY: mshr $(MSHR_JOBS) mshr-prepare bench bench-prepare bench-4x8 bench-4x8-prepare fetch lsu-xsim
+.PHONY: mshr $(MSHR_JOBS) mshr-prepare bench bench-prepare bench-shapes bench-shapes-prepare fetch lsu-xsim
+.PHONY: $(EXTRA_BENCH) $(addsuffix -prepare,$(EXTRA_BENCH))
 
 help:
 	@echo "make asm [SRC=...]   汇编 kernel 到 $(BUILD)/<kernel>.bin"
@@ -57,9 +59,11 @@ help:
 	@echo "make bench           4×4 固定工作量、AXI 0/20/80 拍和随机矩阵，报告在 $(BUILD)/bench/"
 	@echo "make mshr            4×4 的 1、2、4 项缺失队列对照、连续启动、错误和随机掩码，报告在 $(BUILD)/mshr/"
 	@echo "make bench-4x8       4×8 以 16、32 线程平分相同工作量，报告在 $(BUILD)/bench-4x8/"
+	@echo "make bench-8x4       8×4 以 16、32 线程平分相同工作量，报告在 $(BUILD)/bench-8x4/"
+	@echo "make bench-shapes    三种形状的等线程和满载对照，报告在 $(BUILD)/bench-shapes/"
 	@echo "make fetch           运行 bench，再逐拍检查 1–4 个 warp 的发射序列，记录在 $(BUILD)/fetch/"
 	@echo "make build-check     检查构建依赖、失败退出码和打包脚本，无需 Vivado"
-	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + lsu + protocol + shapes + fetch + bench-4x8 + mshr + build-check"
+	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + lsu + protocol + shapes + fetch + bench-shapes + mshr + build-check"
 	@echo "make clean           清理构建产物"
 
 $(BUILD):
@@ -183,15 +187,22 @@ bench-prepare:
 bench: bench-prepare $(RTL_TB)
 	CARGO=$(CARGO) python3 cases/bench/run.py --rtl-tb $(RTL_TB) --out $(BUILD)/bench
 
-# 同一份 4×8 RTL，先保持 16 线程的程序不变，再用 32 线程分担同样的工作。
-bench-4x8-prepare:
-	@rm -f $(foreach t,16 32,$(BUILD)/bench-4x8/$(t)/report.md $(BUILD)/bench-4x8/$(t)/report.csv)
+# 两种可驻留 32 线程的形状，各跑一次等线程和一次满载。
+$(addsuffix -prepare,$(EXTRA_BENCH)): bench-%-prepare:
+	@rm -f $(foreach t,16 32,$(BUILD)/bench-$*/$(t)/report.md $(BUILD)/bench-$*/$(t)/report.csv)
 
-bench-4x8: bench-4x8-prepare $(BUILD)/obj_4x8/tb_core
+$(EXTRA_BENCH): bench-%: bench-%-prepare $(BUILD)/obj_%/tb_core
 	@for threads in 16 32; do \
-	    CARGO=$(CARGO) python3 cases/bench/run.py --rtl-tb $(BUILD)/obj_4x8/tb_core \
-	        --warps 8 --threads $$threads --out $(BUILD)/bench-4x8/$$threads || exit 1; \
+	    CARGO=$(CARGO) python3 cases/bench/run.py --rtl-tb $(BUILD)/obj_$*/tb_core \
+	        --lanes $(word 1,$(subst x, ,$*)) --warps $(word 2,$(subst x, ,$*)) \
+	        --threads $$threads --out $(BUILD)/bench-$*/$$threads || exit 1; \
 	done
+
+bench-shapes-prepare:
+	@rm -f $(BUILD)/bench-shapes/report.md $(BUILD)/bench-shapes/report.csv
+
+bench-shapes: bench-shapes-prepare bench $(EXTRA_BENCH)
+	python3 cases/bench/compare.py $(BUILD)
 
 # 深度进入目标路径，防止把不同宏配置编译成同一份二进制。各深度共用同一套 R1 测试。
 $(BUILD)/obj_mshr%/tb_core: $(TB_DEPS) | $(BUILD)
@@ -228,7 +239,7 @@ lsu-xsim: rtl/SK_pkg.sv rtl/core/SK_lsu_queue.sv rtl/core/SK_lsu.sv tb/tb_lsu_x.
 build-check:
 	bash tb/test_build.sh
 
-regress: lint test rtl-lint rtl-sim regfile lsu protocol shapes fetch bench-4x8 mshr build-check
+regress: lint test rtl-lint rtl-sim regfile lsu protocol shapes fetch bench-shapes mshr build-check
 
 clean:
 	rm -rf $(BUILD) obj_dir tools/target

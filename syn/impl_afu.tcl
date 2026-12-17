@@ -145,6 +145,9 @@ proc implement {shape period sources} {
         if {![string is double -strict $slack]} { error "Invalid $key" }
         append summary "\n  $key=$slack ns [expr {$slack < 0 ? "VIOLATED" : "MET"}]"
         append summary " [get_property STARTPOINT_PIN $path] -> [get_property ENDPOINT_PIN $path]"
+        append summary "\n    data_ns=[get_property DATAPATH_DELAY $path]"
+        append summary " logic_ns=[get_property DATAPATH_LOGIC_DELAY $path]"
+        append summary " route_ns=[get_property DATAPATH_NET_DELAY $path]"
     }
     set fd [open summary.txt w]
     puts $fd $summary

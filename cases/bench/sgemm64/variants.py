@@ -149,11 +149,12 @@ def programs(threads=16):
         yield name, source
 
 
-def write_cases(directory, randomize=False, threads=16):
+def write_cases(directory, randomize=False, threads=16, lanes=4):
     """沿用原版的启动参数、矩阵地址、C 的哨兵和读回窗口。"""
     directory.mkdir(parents=True, exist_ok=True)
     spec = (HERE / "sgemm64.toml").read_text().split('program = "sgemm64.s"', 1)[1]
-    spec = spec.replace("nwarp = 4", f"nwarp = {threads//4}").replace("block_dim = 16", f"block_dim = {threads}")
+    spec = spec.replace("warpsz = 4", f"warpsz = {lanes}").replace("nwarp = 4", f"nwarp = {threads//lanes}")
+    spec = spec.replace("block_dim = 16", f"block_dim = {threads}")
     if randomize:
         for matrix, seed in zip("ab", SEEDS):
             spec = spec.replace(

@@ -51,12 +51,19 @@ for cargo in false true; do
     test ! -e build/bench/report.csv
     test ! -e build/bench/random/sgemm64/state.json
 done
-mkdir -p build/bench-4x8/{16,32}
-touch build/bench-4x8/{16,32}/report.{md,csv}
-if make bench-4x8 CARGO=false >bench-4x8.log 2>&1; then echo 'bench-4x8 漏报对拍失败'; exit 1; fi
-for report in build/bench-4x8/{16,32}/report.{md,csv}; do
-    test ! -e "$report"
+for target in bench-4x8 bench-8x4; do
+    mkdir -p "build/$target"/{16,32}
+    touch "build/$target"/{16,32}/report.{md,csv}
+    if make "$target" CARGO=false >"$target.log" 2>&1; then echo "$target 漏报对拍失败"; exit 1; fi
+    for report in "build/$target"/{16,32}/report.{md,csv}; do
+        test ! -e "$report"
+    done
 done
+mkdir -p build/bench-shapes
+touch build/bench-shapes/report.{md,csv}
+if make bench-shapes CARGO=false >compare.log 2>&1; then echo 'bench-shapes 漏报失败'; exit 1; fi
+test ! -e build/bench-shapes/report.md
+test ! -e build/bench-shapes/report.csv
 mkdir -p build/mshr build/obj_protocol_mshr1
 printf '#!/bin/sh\nexit 0\n' >build/obj_protocol_mshr1/tb_protocol
 chmod +x build/obj_protocol_mshr1/tb_protocol
