@@ -11,7 +11,7 @@ using namespace skein::grid;
 
 struct Args {
     std::string xclbin, banks, image, csv, program, mode;
-    uint32_t n = 0, warmup = 0, repeat = 1;
+    uint32_t n = 0, warmup = 0, repeat = 1, block_words = 4096;
     bool smoke = false, guard = false;
 };
 
@@ -29,8 +29,9 @@ Args parse(int argc, char** argv) {
         else if (key == "--csv") a.csv = value;
         else if (key == "--program") a.program = value;
         else if (key == "--mode") a.mode = value;
-        else if (key == "--size" || key == "--repeat" || key == "--warmup") {
-            auto& dst = key == "--size" ? a.n : key == "--warmup" ? a.warmup : a.repeat;
+        else if (key == "--size" || key == "--repeat" || key == "--warmup" || key == "--block-words") {
+            auto& dst = key == "--size" ? a.n : key == "--warmup" ? a.warmup :
+                        key == "--block-words" ? a.block_words : a.repeat;
             const char* end = value.data() + value.size();
             auto result = std::from_chars(value.data(), end, dst);
             if (result.ec != std::errc() || result.ptr != end) die(key + " 必须是十进制非负整数");
@@ -41,24 +42,26 @@ Args parse(int argc, char** argv) {
     if (!a.smoke && (a.image.empty() || a.csv.empty() || std::ifstream(a.csv) ||
                      !a.repeat || a.repeat > 65535 || a.warmup > 65535))
         die("需要 --image、新文件 --csv 和有效的预热、采样次数");
+    if (a.program != "vec" && a.block_words != 4096) die("--block-words 只用于向量加");
     return a;
 }
 
 struct Slot {
     ComputeUnit cu;
     Slice plan;
-    uint32_t number;
+    uint32_t number, arg2;
     uint32_t idle_cycles = 0;
     int64_t start_ns = 0, done_ns = 0;
     std::vector<uint32_t> expected;
 
-    Slot(const Device& board, uint32_t id, Slice p) : cu(board, id), plan(p), number(id) {}
+    Slot(const Device& board, uint32_t id, Slice p, uint32_t arg)
+        : cu(board, id), plan(p), number(id), arg2(arg) {}
 
     void configure(uint32_t n) {
         if (!plan.blocks) return;
         cu.configure(plan.blocks, THREADS, A, B, C, n);
         cu.write(REG_ARG1, plan.first);
-        cu.write(REG_ARG2, number);
+        cu.write(REG_ARG2, arg2);
     }
 
     void prepare(const Args& args, const Data& data, const std::vector<uint32_t>& image) {
@@ -69,7 +72,7 @@ struct Slot {
             const uint64_t base = cu.read(REG_BASE_LO) | (uint64_t(cu.read(REG_BASE_HI)) << 32);
             if (base != cu.base() || cu.read(REG_GRID) != plan.blocks || cu.read(REG_BLOCK_DIM) != THREADS ||
                 cu.read(REG_PTR_A) != A || cu.read(REG_PTR_B) != B || cu.read(REG_PTR_C) != C ||
-                cu.read(REG_ARG0) != args.n || cu.read(REG_ARG1) != plan.first || cu.read(REG_ARG2) != number)
+                cu.read(REG_ARG0) != args.n || cu.read(REG_ARG1) != plan.first || cu.read(REG_ARG2) != arg2)
                 die("启动参数或 BO 高低地址读回失败");
             if (plan.a_words) std::copy_n(data.a.data()+plan.offset, plan.a_words, cu.at(A));
             if (plan.b_words) std::copy_n(data.b.data()+plan.b_offset, plan.b_words, cu.at(B));
@@ -145,7 +148,7 @@ void measure(const Args& args, const Device& board, std::vector<Slot>& slots, Mo
     std::ofstream csv;
     csv.exceptions(std::ios::failbit | std::ios::badbit);
     csv.open(args.csv);
-    csv << "program,size,mode,guard,sample,uuid,cu,group,bo_address,first,grid,offset,words,b_words,"
+    csv << "program,size,block_words,mode,guard,sample,uuid,cu,group,bo_address,first,grid,offset,words,b_words,"
            "h2d_bytes,d2h_bytes,h2d_ns,config_ns,run_ns,status_ns,d2h_ns,e2e_ns,start_ns,done_ns";
     for (const auto& field : PERF) csv << ',' << field.name;
     csv << '\n';
@@ -171,7 +174,8 @@ void measure(const Args& args, const Device& board, std::vector<Slot>& slots, Mo
 
         for (auto& slot : slots) {
             const auto& p = slot.plan;
-            csv << args.program << ',' << args.n << ',' << args.mode << ',' << args.guard << ','
+            csv << args.program << ',' << args.n << ',' << (args.program == "vec" ? args.block_words : 0)
+                << ',' << args.mode << ',' << args.guard << ','
                 << i-args.warmup << ',' << board.uuid.to_string() << ',' << slot.number << ','
                 << slot.cu.group() << ',' << slot.cu.base() << ',' << p.first << ',' << p.blocks << ','
                 << p.offset << ',' << p.words << ',' << p.b_words << ','
@@ -199,7 +203,7 @@ int main(int argc, char** argv) try {
         die("需要 --program bid/vec/batch/rows 和 --mode one/two/serial/parallel");
     const auto work = args.smoke ? Work::bid : jobs.at(args.program);
     const auto mode = args.smoke ? Mode::one : modes.at(args.mode);
-    const auto plans = partition(work, args.smoke ? 1 : args.n, args.banks.size(), mode);
+    const auto plans = partition(work, args.smoke ? 1 : args.n, args.banks.size(), mode, args.block_words);
     std::vector<uint32_t> image;
     if (!args.smoke) image = load_words(args.image);
     Device board(args.xclbin);
@@ -207,7 +211,7 @@ int main(int argc, char** argv) try {
     std::vector<uint64_t> addresses;
     slots.reserve(plans.size());
     for (unsigned i = 0; i < plans.size(); ++i) {
-        auto& cu = slots.emplace_back(board, i+1, plans[i]).cu;
+        auto& cu = slots.emplace_back(board, i+1, plans[i], work == Work::vec ? args.block_words : i+1).cu;
         if (cu.lanes() != 8 || cu.warps() != 4 || !(cu.read(REG_CTRL) & 4)) die("CU 仍忙或 SHAPE 不是 8×4");
         check_bo(args.banks[i]-'0', cu.group(), cu.base(), addresses);
         addresses.push_back(cu.base());

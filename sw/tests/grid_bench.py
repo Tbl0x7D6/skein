@@ -8,7 +8,7 @@ from statistics import median
 import sys
 
 from board_bench import digest, examine, invoke, require, traffic, write_csv
-from grid_spec import STRIDE, cases, check_work, line_bytes, partition, total
+from grid_spec import STRIDE, VECTORS, cases, check_work, kernel, line_bytes, partition, total
 
 
 HOST = Path(__file__).resolve().parents[1] / "runtime/skein_grid"
@@ -38,7 +38,8 @@ def check_sample(raw, info, job, model, guard, sample, warmup):
     require(len(raw) == count, "样本缺 CU")
     rows = []
     for i, (row, unit, plan) in enumerate(zip(raw, units(info), partition(*job, count)), 1):
-        require(row["uuid"].lower() == info["uuid"] and row["program"] == program and row["mode"] == mode,
+        require(row["uuid"].lower() == info["uuid"] and row["program"] == kernel(program)
+                and int(row["block_words"]) == VECTORS.get(program, 0) and row["mode"] == mode,
                 "镜像、程序或运行方式不符")
         r = {k: int(v) for k, v in row.items() if k not in ("uuid", "program", "mode")}
         require((r["size"], r["guard"], r["sample"], r["cu"]) == (n, guard, sample, i)
@@ -97,7 +98,7 @@ def run(args):
     report = args.grid / "report.json"
     model = json.loads(report.read_text())
     for name in STRIDE:
-        require(digest(args.grid / f"{name}.bin") == model[name]["sha256"], f"{name} IMEM 与 RTL 不符")
+        require(digest(args.grid / f"{kernel(name)}.bin") == model[name]["sha256"], f"{name} IMEM 与 RTL 不符")
     banks = "".join(str(u["bank"]) for u in units(info))
     out = args.out
     out.mkdir(parents=True)
@@ -110,10 +111,11 @@ def run(args):
         program, n, mode = job
         name = f"{program}-{n}-{mode}"
         path = out / f"{name}.csv"
-        invoke(out, name, host + ["--program", program, "--size", str(n), "--mode", mode,
-                                  "--image", args.grid / f"{program}.bin", "--csv", path,
+        extra = ["--block-words", str(VECTORS[program])] if program in VECTORS else []
+        invoke(out, name, host + ["--program", kernel(program), "--size", str(n), "--mode", mode,
+                                  "--image", args.grid / f"{kernel(program)}.bin", "--csv", path,
                                   "--warmup", str(args.warmup), "--repeat", str(args.repeat)]
-               + (["--guard"] if args.guard else []))
+               + extra + (["--guard"] if args.guard else []))
         try:
             samples = read_samples(path, info, job, model, args.guard, args.repeat, args.warmup)
         except ValueError as error:

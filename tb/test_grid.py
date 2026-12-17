@@ -8,7 +8,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sw/tests"))
 from grid_bench import check_sample, validate_link
 from compare_grid import normalize, summarize
-from grid_spec import cases, partition
+from grid_spec import STRIDE, VECTORS, cases, kernel, partition
 
 
 def reject(fn):
@@ -34,8 +34,8 @@ def test(build):
         for guard in (True, False):
             for job in cases(count, guard):
                 for p in partition(*job, count):
-                    tail = p["words"]%4096
-                    if job[0] == "vec" and tail and str(tail) not in model["vec"]["fixed"]:
+                    tail = p["words"]%STRIDE[job[0]]
+                    if job[0] in VECTORS and tail and str(tail) not in model[job[0]]["fixed"]:
                         raise ValueError(f"向量尾块 {job} 缺少 RTL 对拍")
 
     def sample(job, second_base):
@@ -48,7 +48,8 @@ def test(build):
             else:
                 perf = dict.fromkeys(rows[0], 0)
             size = (plan["words"]+15)//16*64
-            perf.update(plan, program=job[0], mode=job[2], uuid=info["uuid"], size=job[1], sample=0, guard=0,
+            perf.update(plan, program=kernel(job[0]), block_words=STRIDE[job[0]], mode=job[2],
+                        uuid=info["uuid"], size=job[1], sample=0, guard=0,
                         cu=i, group=2, bo_address=unit["base"] if i == 1 else second_base,
                         h2d_bytes=3*size, d2h_bytes=size, h2d_ns=17, config_ns=19, run_ns=1000000,
                         status_ns=21, d2h_ns=23, e2e_ns=1000080, start_ns=i*50 if size else 0,
@@ -56,7 +57,7 @@ def test(build):
             rows.append(perf)
         return rows
 
-    job = ("vec", 8205, "parallel")
+    job = ("vec4096", 8205, "parallel")
     raw = sample(job, unit["base"] + (1 << 20))
 
     def check(rows, task=job, warmup=0):
@@ -66,7 +67,7 @@ def test(build):
     reject(lambda: check(raw, warmup=1))
     reject(lambda: check(raw[:1]))
     reject(lambda: check(raw[::-1]))
-    for key, bad in (("cu", 1), ("sample", 1), ("uuid", "unknown"), ("program", "batch"),
+    for key, bad in (("cu", 1), ("sample", 1), ("uuid", "unknown"), ("program", "batch"), ("block_words", 1024),
                      ("group", 1), ("bo_address", 0x60000fffc0), ("bo_address", 0x6000100004),
                      ("bo_address", 0x63fff00040), ("grid", 0), ("first", 2), ("offset", 4097),
                      ("words", 4096), ("d2h_bytes", 4096*4), ("h2d_bytes", 0), ("retired", 1),
@@ -75,12 +76,12 @@ def test(build):
         changed = [raw[0], dict(raw[1], **{key: bad})]
         reject(lambda: check(changed))
 
-    serial = ("vec", 8205, "serial")
+    serial = ("vec4096", 8205, "serial")
     rows = sample(serial, unit["base"] + (1 << 20))
     reject(lambda: check(rows, serial))
     rows[1]["start_ns"] = 300001
     check(rows, serial)
-    single = ("vec", 1, "parallel")
+    single = ("vec4096", 1, "parallel")
     rows = sample(single, unit["base"] + (1 << 20))
     check(rows, single)
     rows[1]["cycles"] = 1

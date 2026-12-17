@@ -3,23 +3,36 @@
 from board_bench import FIXED, check_counters, require
 
 
-STRIDE = dict(bid=32, vec=4096, batch=4096, rows=2048)
+# 所有块长共用 vec.bin，只改 ARG2。2048 字附近加密采样，观察脏行替换开始出现的位置。
+GRAINS = (64, 128, 256, 512, 1024, 1536, 1792, 2048, 2304, 2560, 3072, 3584, 4096, 6144, 8192, 16384, 32768, 65536)
+VECTORS = {f"vec{step}": step for step in GRAINS}
+STRIDE = dict(bid=32, batch=4096, rows=2048, **VECTORS)
 TAILS = (1, 7, 8, 9, 13, 15, 16, 17, 31, 32, 33, 63, 64, 65, 4095)
 # rows 和 batch 1 的数学结果相同，但 rows 的两个 block 各读一次完整 B。
-BENCH = (("batch", 1), ("rows", 1), ("batch", 2), ("batch", 15), ("batch", 16),
-         ("vec", 4096), ("vec", 8192), ("vec", 8193), ("vec", 65536), ("vec", 65549))
+BENCH = [("batch", 1), ("rows", 1), ("batch", 2), ("batch", 15), ("batch", 16),
+         ("vec4096", 8192), ("vec4096", 8193), ("vec4096", 65549)]
+BENCH += [(p, n) for p in ("vec256", "vec1024", "vec2048", "vec4096") for n in (4096, 4097)]
+BENCH += [(p, 65536) for p in VECTORS]
+
+
+def kernel(program):
+    return "vec" if program in VECTORS else program
 
 
 def cases(count, guard):
     if guard:
         mode = "parallel" if count == 2 else "one"
         for program, sizes in (("bid", (1, 2, 3, 255)), ("rows", (1,)), ("batch", (1, 3, count*20)),
-                               ("vec", (*TAILS, 4096, 4097, 8193, count*81920-1, count*81920))):
+                               ("vec4096", (*TAILS, 4096, 4097, 8193, count*81920-1, count*81920))):
             for size in sizes:
                 yield program, size, mode
+        for program in ("vec1024", "vec2048", "vec256"):
+            step = STRIDE[program]
+            for n in (step-1, step, step+1, 4097, count*81920):
+                yield program, n, mode
         if count == 2:
             for mode in ("one", "two", "serial"):
-                for program, size in (("bid", 5), ("vec", 8205), ("batch", 3), ("rows", 1)):
+                for program, size in (("bid", 5), ("vec4096", 8205), ("batch", 3), ("rows", 1)):
                     yield program, size, mode
     else:
         for program, size in BENCH:
@@ -27,14 +40,14 @@ def cases(count, guard):
                 yield program, size, "one"
                 continue
             # 在同一个双核镜像上再测两颗核各自独跑，以及同一份切分串行执行。
-            if (program, size) in (("batch", 16), ("vec", 65536), ("rows", 1)):
+            if (program, size) in (("batch", 16), ("vec2048", 65536), ("vec4096", 65536), ("rows", 1)):
                 for mode in ("one", "two", "serial"):
                     yield program, size, mode
             yield program, size, "parallel"
 
 
 def total(program, n):
-    return n if program == "vec" else n*32 if program == "bid" else n*4096
+    return n if program in VECTORS else n*32 if program == "bid" else n*4096
 
 
 def partition(program, n, mode, count):
@@ -64,8 +77,10 @@ def check_work(r, program, model):
     words = r["words"]
     full, tail = divmod(words, STRIDE[program])
     blocks = model[program]["fixed"]
-    fixed = {k: full*blocks[str(STRIDE[program])][k] + (blocks[str(tail)][k] if tail else 0)
-             for k in FIXED}
+    fixed = {k: full*blocks[str(STRIDE[program])][k] if full else 0 for k in FIXED}
+    if tail:
+        for k in FIXED:
+            fixed[k] += blocks[str(tail)][k]
     check_counters(r, fixed)
     matmul = program in ("batch", "rows")
     require(r["fma_lanes"] == (64*words if matmul else 0)

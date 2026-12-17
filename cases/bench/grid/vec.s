@@ -1,4 +1,4 @@
-; R8 的 8×4 向量加。一个 block 分 4096 字，ARG0 是整批字数，ARG1 是本 CU 首块号。
+; R8 的 8×4 向量加。ARG0 是整批字数，ARG1 是本 CU 首块号，ARG2 是每个 block 的字数。
 ; 本地 BID 选 BO 偏移。全局块号用来求尾块长度，所有完整轮都走 R7 的独占行循环。
         SREAD   r1, S_PTR_A
         SREAD   r2, S_PTR_B
@@ -6,15 +6,16 @@
         SREAD   r4, S_ARG0
         SREAD   r5, S_BID
         SREAD   r6, S_ARG1
+        SREAD   r7, S_ARG2
         ADD     r6, r6, r5
-        SHLI    r6, r6, 12
+        MUL     r6, r6, r7
         SUB     r4, r4, r6
-        LI      r7, 4096
         CMP.LT  p0, r4, r7
         SEL     r4, r4, r7, p0
         ANDI    r9, r4, 63
         SUB     r4, r4, r9
-        SHLI    r5, r5, 14
+        MUL     r5, r5, r7
+        SHLI    r5, r5, 2
         SREAD   r12, S_WID
         SREAD   r13, S_LANEID
         SHLI    r12, r12, 4

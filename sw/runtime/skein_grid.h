@@ -16,7 +16,7 @@ constexpr uint32_t MAX_WORDS = (BO_BYTES-C)/4;
 static_assert(A % LINE == 0 && B % LINE == 0 && C % LINE == 0 && BO_BYTES % LINE == 0);
 static_assert(A + MAX_WORDS*4 <= B && B + MAX_WORDS*4 <= C && MAX_WORDS == 20*MATRIX);
 
-// 一个向量 block 处理 4096 字。一张矩阵可占一个 block，或把上下半张各交给一个 block。
+// 一个向量 block 处理整数条 64 B 行。一张矩阵可占一个 block，或把上下半张各交给一个 block。
 enum class Work { bid, vec, batch, rows };
 enum class Mode { one, two, serial, parallel };  // 仅 CU1、仅 CU2、分块串行、分块并行
 
@@ -30,7 +30,8 @@ struct Slice {
     uint32_t download() const { return bytes(words); }
 };
 
-inline std::vector<Slice> partition(Work work, uint32_t n, unsigned cus, Mode mode) {
+inline std::vector<Slice> partition(Work work, uint32_t n, unsigned cus, Mode mode,
+                                    uint32_t block_words = 4096) {
     if ((cus != 1 && cus != 2) || (cus == 1 && mode != Mode::one))
         throw std::invalid_argument("CU 数与运行方式不符");
     const unsigned used = mode == Mode::one || mode == Mode::two ? 1 : 2;
@@ -38,7 +39,10 @@ inline std::vector<Slice> partition(Work work, uint32_t n, unsigned cus, Mode mo
                            used*MAX_WORDS / (work == Work::batch ? MATRIX : 1);
     // 在乘 4096、向上取整或分配空间前检查原始长度。
     if (!n || n > limit) throw std::invalid_argument("工作量越界，上限 " + std::to_string(limit));
-    const uint32_t stride = work == Work::bid ? THREADS : work == Work::rows ? MATRIX/2 : MATRIX;
+    if (work == Work::vec && (!block_words || block_words > MAX_WORDS || block_words % (LINE/4)))
+        throw std::invalid_argument("向量块必须能放进单个 BO 且为 16 字的整数倍");
+    const uint32_t stride = work == Work::vec ? block_words :
+                            work == Work::bid ? THREADS : work == Work::rows ? MATRIX/2 : MATRIX;
     const uint32_t words = work == Work::vec ? n : n*(work == Work::bid ? THREADS : MATRIX);
     const uint32_t blocks = (words+stride-1)/stride;
     std::vector<Slice> plans(cus);
@@ -61,7 +65,7 @@ inline std::vector<Slice> partition(Work work, uint32_t n, unsigned cus, Mode mo
         }
         if (p.offset*4 % LINE || C + p.download() > BO_BYTES ||
             A + Slice::bytes(p.a_words) > B || B + Slice::bytes(p.b_words) > C)
-            throw std::logic_error("分块未对齐或超出 BO");
+            throw std::invalid_argument("分块未对齐或超出 BO");
         first += p.blocks;
     }
     return plans;

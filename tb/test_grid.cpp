@@ -11,29 +11,36 @@ template <typename F> void reject(F fn) {
     throw std::logic_error("没有拒绝非法分块或 BO");
 }
 
-int main() {
+static void vector_splits(uint32_t step) {
     for (uint32_t n = 1; n <= 2*MAX_WORDS; ++n) {
-        auto p = partition(Work::vec, n, 2, Mode::parallel);
+        auto p = partition(Work::vec, n, 2, Mode::parallel, step);
         const auto& a = p[0];
         const auto& b = p[1];
         assert(a.first == 0 && a.offset == 0 && a.words > 0 && a.words + b.words == n);
-        assert(a.blocks + b.blocks == (n+4095)/4096);
-        assert(!b.words || (a.blocks == b.first && b.offset == a.words && b.offset == 4096*b.first));
+        assert(a.blocks + b.blocks == (n+step-1)/step);
+        assert(!b.words || (a.blocks == b.first && b.offset == a.words && b.offset == step*b.first));
         for (const auto& s : p) {
-            assert(s.blocks == (s.words+4095)/4096 && s.words <= 81920);
+            assert(s.blocks == (s.words+step-1)/step && s.words <= 81920);
             assert(s.upload() == 3*s.download() && s.download() == 64*((s.words+15)/16));
         }
         // 在所有合法的整块切点中，最慢 CU 的工作量应最小。
-        for (uint32_t cut = 4096; cut < n; cut += 4096)
+        for (uint32_t cut = step; cut < n; cut += step)
             assert(std::max(a.words,b.words) <= std::max(cut,n-cut));
         if (n <= MAX_WORDS) {
-            auto solo = partition(Work::vec, n, 1, Mode::one);
-            auto second = partition(Work::vec, n, 2, Mode::two);
+            auto solo = partition(Work::vec, n, 1, Mode::one, step);
+            auto second = partition(Work::vec, n, 2, Mode::two, step);
             assert(!second[0].blocks && second[1].words == n);
             assert(solo[0].upload() == a.upload()+b.upload());
         }
     }
+}
 
+int main() {
+    for (uint32_t step : {4096, 2048, 1024, 256}) vector_splits(step);
+    for (uint32_t step : {0u, 15u, 17u, 81936u, UINT32_MAX})
+        reject([&] { partition(Work::vec, 4096, 2, Mode::parallel, step); });
+    // 即使总量没超过两个 BO，如果每块太大导致某一份超过窗口也要拒绝。
+    reject([] { partition(Work::vec, 163840, 2, Mode::parallel, 65536); });
     for (auto mode : {Mode::one, Mode::two, Mode::parallel, Mode::serial}) {
         const bool split = mode == Mode::parallel || mode == Mode::serial;
         auto half = partition(Work::rows, 1, 2, mode);
@@ -74,5 +81,5 @@ int main() {
     reject([&] { check_bo(2, 2, base+skein::BO_BYTES-64, {base}); });
     reject([&] { check_bo(2, 2, end-skein::BO_BYTES+64, {}); });
     reject([&] { check_bo(2, 2, UINT64_MAX-63, {}); });
-    std::puts("grid host PASS  163840 个向量长度、空闲 CU、行切分、块号和 BO 边界");
+    std::puts("grid host PASS  4 × 163840 个向量长度、空闲 CU、行切分、块号和 BO 边界");
 }

@@ -10,7 +10,7 @@ import sys
 
 from board_bench import digest, platform, require, traffic, write_csv
 from grid_bench import PHASES, read_samples, totals, units, validate_link
-from grid_spec import cases, total
+from grid_spec import VECTORS, cases, total
 
 
 def topology(info):
@@ -78,7 +78,7 @@ def summarize(info, job, samples):
     cores = [per_cu(key, samples, i) for i in range(len(units(info)))]
     first = samples[0]
     stats = totals(samples)
-    row = dict(**key, samples=len(samples), cus=len(cores), active=sum(bool(r["grid"]) for r in first),
+    row = dict(**key, block_words=VECTORS.get(p, ""), samples=len(samples), cus=len(cores), active=sum(bool(r["grid"]) for r in first),
                words=total(p, n), **stats)
     for field in PHASES:
         row[field] = median(g[0][field] for g in samples)
@@ -103,7 +103,7 @@ def summarize(info, job, samples):
             row[f"d{bank}_{op}_bytes"] = 64 * sum(r[f"axi_{op}_txn"] for r in first if r["group"] == bank)
         wire = row[f"d{bank}_rd_bytes"] + row[f"d{bank}_wr_bytes"]
         row[f"d{bank}_GB_s"] = round(wire/row["run_ns"], 6)
-    row["ops"] = n if p == "vec" else n*2*64**3
+    row["ops"] = n if p in VECTORS else n*2*64**3
     for scope in ("cu", "region"):
         row[scope+"_lut"] = info["area"][scope]["lut"]
     for scope, time in (("run", "run_ns"), ("e2e", "e2e_ns")):
