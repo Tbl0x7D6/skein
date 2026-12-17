@@ -19,8 +19,13 @@ R5 [分开调度共享和全局访存](docs/plan.md#r5-共享内存与访存调�
 R6 [允许不同 warp 的 L1 缺失重叠](docs/plan.md#r6-验收记录)，默认保留 4 个缺失记录项
 （MSHR）。4×4 跑相同的独立行向量加，AXI 额外延迟 80 拍时，从 1 项到 4 项，
 核内周期从 21,746 降至 12,545。四个 warp 若访问同一行，实际读峰值仍是 1。
-这些周期来自 RTL 仿真。[R7](docs/plan.md#r7-单核选型与上板)固定输入和总计算量，
-比较加宽 warp 与增加驻留 warp 对单核吞吐、单位 LUT 吞吐及端到端时间的影响。
+这些周期来自 RTL 仿真。
+
+[R7](docs/plan.md#r73-上板与单核取舍)在 U250 上实测了三个形状、两个 DDR 通道。
+同为 150 MHz、SLR2、DDR[2]，8×4 用满 32 线程做 64×64 行主序分块整数矩阵乘，
+核内 681.38 µs，含 PCIe 传输的热启动 724.91 µs。核内吞吐为默认 4×4 的 1.70 倍，
+按 CU 的 LUT 数折算为 0.94 倍。每个 warp 独占一行的向量加由 4×8 领先。
+三种形状共用一套 RTL，打包时选择 lane × warp。
 
 ## 快速上手
 
@@ -51,20 +56,25 @@ make bench-4x8                                                   # 4×8，比较
 make bench-8x4                                                   # 8×4，同样跑 16 和 32 线程
 make -j3 bench-shapes                                            # 三种形状共 240 组计时、25 组随机输入
 make -j3 board-check                                             # 包含 bench-shapes，无需 XRT 和板卡
+python3 sw/tests/replay_board.py build docs/r7/board.csv build/replay-r7  # 用 R7 板测重放 RTL，需先做 board-check
 make -j4 regress                                                # Rust、RTL lint、对拍、协议、形状、取指、访存、基准和构建检查
 ```
 
 完整的打包、链接、板测命令见[工程手册 §2.8](docs/practice.md#28-单核选型与复测)。
-下面以 4×4、SLR2、DDR[1] 为例。在安装 Vitis 2022.1 的机器上运行前四行。
-在板卡机上确认 XDMA shell 已就绪，再用同一镜像和对拍过的输入做验收。
+下面以 R7 的 8×4、SLR2、DDR[2] 同频实验为例。先在 Vitis 2022.1 环境中链接，
+再按手册将已检查的镜像、清单和对拍过的输入放到板卡机。每次复测都用新的结果目录。
 
 ```bash
-./syn/u250/build_xo.sh build/u250 --shape 4x4
-FOREGROUND=1 KERNEL_FREQ=150 ./syn/u250/build_xclbin_alt.sh build/u250_150 syn/u250/link_slr2.cfg --save-temps
-python3 syn/u250/check_link.py build/u250_150
+# 编译机
+./syn/u250/build_xo.sh build/u250-r7/8x4 --shape 8x4
+XO="$PWD/build/u250-r7/8x4/SK_afu.xo" FOREGROUND=1 KERNEL_FREQ=150 \
+    ./syn/u250/build_xclbin_alt.sh build/u250-r7/8x4-d2 syn/u250/link_slr2_ddr2.cfg --save-temps
+python3 syn/u250/check_link.py build/u250-r7/8x4-d2
 make -j3 board-check
+
+# 板卡机，已加载 XDMA shell
 ./sw/runtime/build.sh
-python3 sw/tests/board_bench.py build/u250_150 build build/board-r7/4x4-d1
+python3 sw/tests/board_bench.py build/u250-r7/8x4-d2 build build/board-r7/8x4-d2
 ```
 
 第一次看流水线，运行 `make fetch` 后对照 `build/fetch/warp1.csv` 和

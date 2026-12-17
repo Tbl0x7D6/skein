@@ -662,11 +662,13 @@ python3 sw/tests/compare_board.py build build/board-r7/board.csv build/board-r7/
 ### 2.9 用一项板测估计仿真等待
 
 同一 bank、同一时钟下，用 4×4 的普通向量加估计两个参数，再看它们能否预测其余程序。
-先运行 `make -j3 board-check` 生成原始用例、输入和零延迟对照。使用 §2.8 的同频汇总表，
-在本地执行以下命令。输出目录需为新目录。
+先生成原始用例、输入和零延迟对照。可直接用仓库里的 [R7 同频板测](r7/board.csv)
+重放，无需 XRT 或 U250。若已按 §2.8 完成一轮自己的实验，把输入 CSV 换成
+`build/board-r7/board.csv`。输出目录需为新目录。
 
 ```bash
-python3 sw/tests/replay_board.py build build/board-r7/board.csv build/replay-r7
+make -j3 board-check
+python3 sw/tests/replay_board.py build docs/r7/board.csv build/replay-r7
 ```
 
 [重放脚本](../sw/tests/replay_board.py)只从每个 bank 的一项标定程序估计延迟。
