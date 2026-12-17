@@ -551,8 +551,11 @@ done
 ```
 
 [链接检查](../syn/u250/check_link.py)从真实镜像的 `CONNECTIVITY` 沿参数 8 找
-`IP_LAYOUT` 中的 CU 和 `MEM_TOPOLOGY` 中的 bank，核对编译选项、工程头文件、
-`ulp.bd` 中的数据段和时钟。再用 [Vivado 脚本](../syn/u250/report_link.tcl)
+`IP_LAYOUT` 中的 CU 和 `MEM_TOPOLOGY` 中的 bank，再用 `SYSTEM_METADATA` 核对平台
+拓扑、CU 的时钟编号和频率。检查器会比较工程导入的 RTL 与 `.xo` 内的文件，检查
+`ulp.bd` 中的数据段和时钟，并确认镜像的 `BITSTREAM` 与 `_x/link/int/partial.bit`
+逐字节一致。它读取 v++ 在 `_x/reports/link/imp/` 导出的全设计时序和资源报告，
+再用 [Vivado 脚本](../syn/u250/report_link.tcl)
 打开同一实现目录下的布线检查点。若有多个检查点，使用 `--checkpoint` 指定最终
 实现对应的 `*_routed.dcp`。在 `audit/` 下查看以下文件。
 
@@ -562,7 +565,7 @@ done
 | `timing.rpt`、`paths.tsv`、`route.rpt` | 全设计是否满足建立、保持和脉宽约束？最慢路径从哪个时钟到哪个时钟？可布线的网是否全部布完？ |
 | `slr.rpt`、`congestion.rpt` | 各边界的 SLL 用量、布局结束和布线开始时的拥塞窗口分别是多少？ |
 | `crossings.tsv`、`crossing.rpt`、`memory_or_cu.rpt` | 哪条信号跨区？它的物理驱动、负载和相关时序路径在哪里？有对应跨区网才有后两种报告。 |
-| `manifest.json` | 哪个 `.xo`、BD、DCP 和 `.xclbin` 对应本次结果？文件中保留 SHA-256、UUID、实际频率、bank、资源和时序。 |
+| `manifest.json` | 哪个 `.xo`、BD、DCP、部分位流和 `.xclbin` 对应本次结果？文件中保留 SHA-256、UUID、实际频率、bank、资源和时序。 |
 
 `crossings.tsv` 只计有放置原语作为驱动和负载的信号。先按 `PARENT` 合并层次分段，
 再按源和目的的 `SLR_INDEX` 取每张网、每个目的区的一对引脚。全局时钟、固定 shell
