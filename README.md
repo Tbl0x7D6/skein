@@ -22,9 +22,10 @@ R6 [允许不同 warp 的 L1 缺失重叠](docs/plan.md#r6-验收记录)，默�
 这些周期来自 RTL 仿真。
 
 [R7](docs/plan.md#r73-上板与单核取舍)在 U250 上实测了三个形状、两个 DDR 通道。
-同为 150 MHz、SLR2、DDR[2]，8×4 用满 32 线程做 64×64 行主序分块整数矩阵乘，
-核内 681.38 µs，含 PCIe 传输的热启动 724.91 µs。核内吞吐为默认 4×4 的 1.70 倍，
-按 CU 的 LUT 数折算为 0.94 倍。每个 warp 独占一行的向量加由 4×8 领先。
+同为 150 MHz、SLR2、DDR[2]，8×4 用满 32 线程做 64×64 分块整数矩阵乘。
+[每个 warp 独占输入、输出缓存行](docs/plan.md#矩阵乘的缓存行分工)后，
+核内 567.97 µs，含 PCIe 传输的热启动 610.72 µs。核内吞吐为默认 4×4 的 1.76 倍，
+按 CU 的 LUT 数折算为 0.98 倍。每个 warp 独占一行的向量加由 4×8 领先。
 三种形状共用一套 RTL，打包时选择 lane × warp。
 
 ## 快速上手
@@ -55,7 +56,8 @@ make fetch                                                       # 包含 bench�
 make bench-4x8                                                   # 4×8，比较 16 和 32 线程平分同样的工作
 make bench-8x4                                                   # 8×4，同样跑 16 和 32 线程
 make -j3 bench-shapes                                            # 三种形状共 240 组计时、25 组随机输入
-make -j3 board-check                                             # 包含 bench-shapes，无需 XRT 和板卡
+make -j3 bench-layout                                            # 分开测量改变 A、B 读入和 C 写出地址分工的收益
+make -j3 board-check                                             # 包含 bench-shapes 和 bench-layout，无需 XRT 和板卡
 python3 sw/tests/replay_board.py build docs/r7/board.csv build/replay-r7  # 用 R7 板测重放 RTL，需先做 board-check
 make -j4 regress                                                # Rust、RTL lint、对拍、协议、形状、取指、访存、基准和构建检查
 ```
@@ -75,6 +77,7 @@ make -j3 board-check
 # 板卡机，已加载 XDMA shell
 ./sw/runtime/build.sh
 python3 sw/tests/board_bench.py build/u250-r7/8x4-d2 build build/board-r7/8x4-d2
+python3 sw/tests/board_bench.py build/u250-r7/8x4-d2 build build/board-layout/8x4-d2 --layout
 ```
 
 第一次看流水线，运行 `make fetch` 后对照 `build/fetch/warp1.csv` 和
@@ -94,6 +97,7 @@ python3 sw/tests/board_bench.py build/u250-r7/8x4-d2 build build/board-r7/8x4-d2
 执行 `make mshr` 后，打开 `build/mshr/report.md`，比较原程序 `vecadd_stream` 和
 [每个 warp 独占一行的版本](cases/kernels/vecadd/lines.s)。再对照 `build/mshr/1/lines.csv`
 和 `build/mshr/4/lines.csv` 的 `ar`、`r`、`pending` 列，数一数[第一笔数据回来前还能发几笔读](docs/practice.md#193-怎样量出真实在途数)。
+同样的办法也能解释[为什么矩阵乘少执行一万条指令，周期几乎没变](docs/practice.md#210-让每个-warp-独占缓存行)。
 
 `make rtl-sim` 默认对拍 52 个用例。测试台通过 AXI-Lite 写入程序和参数、启动、
 轮询完成并读回状态。每项结果的 `cycles` 包含轮询开销。加 `--stats` 可看核内

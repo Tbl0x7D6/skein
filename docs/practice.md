@@ -594,7 +594,7 @@ QSFP 控制、UART 等端口。DDR[1] 与它一致，DDR[2] 多一个输出 `io_
 各有其适用范围，不能据此保证这些外部引脚在任意板级条件下都满足时序。
 
 **测试程序**　用同一提交在有 Verilator 和 Cargo 的机器上执行 `make -j3 board-check`。
-它会跑 `make bench-shapes`，再用 RTL 计数和人为错误测试检查器。若需跨机器复测，
+它会跑 `make bench-shapes` 和 `make bench-layout`，再用 RTL 计数和人为错误测试检查器。若需跨机器复测，
 将以下文件按相同的相对路径复制到板卡机。无需把整个 Vivado 工程复制过去。
 
 - `sw/runtime/` 中的源码和构建脚本、[board_bench.py](../sw/tests/board_bench.py)。
@@ -692,4 +692,58 @@ python3 sw/tests/replay_board.py build docs/r7/board.csv build/replay-r7
 cargo run --quiet --manifest-path tools/Cargo.toml --bin skein-case -- \
     --rtl-tb build/obj_core/tb_core --work-dir build/replay-one --require-all --stats \
     --axi-latency 43,30 cases/bench/vecadd_stream/vecadd_stream.toml
+```
+
+### 2.10 让每个 warp 独占缓存行
+
+[四份程序](../cases/bench/sgemm64/variants.py)用完全相同的行主序矩阵、相同的乘加顺序。
+分别决定多个 warp 是否共用输入行、输出行。读入由 `copy_lines` 生成，写出和计算时
+读取 B 的列号由 `tiles` 决定。[检查器](../cases/bench/layout.py)会确认机器码的差异
+只出现在 RI 格式的地址移位量和访存偏移字段。
+
+先看 8×4 的 32 线程版本。以下命令重放 150 MHz、DDR[2] 所对应的 37、26 拍固定等待。
+用普通的 `tb_core` 就可以记录每拍发生的访存，无需编译带 FST 的版本。
+
+```bash
+make -j3 bench-layout
+base=build/bench-layout/8x4/32
+for name in layout_base layout_both; do
+    image="$base/latency-20/$name/$name"
+    build/obj_8x4/tb_core --bdim 32 --nwarp 4 --image "$image.bin" \
+        --set PTR_A=0x1000 --set PTR_B=0x6000 --set PTR_C=0x10000 \
+        --gmem-init 0x1000 "$image.gmem.0.bin" --gmem-init 0x6000 "$image.gmem.1.bin" \
+        --gmem-init 0x10000 "$image.gmem.2.bin" --mem-window gmem 0x10000 4096 \
+        --axi-rd-latency 37 --axi-wr-latency 26 --dump-state "$base/$name.json" \
+        --dump-lsu "$base/$name-lsu.csv" || exit 1
+done
+```
+
+看 `$base/*-lsu.csv` 中 `group_wid` 非负的行。此时合并后的请求被 L1 接收，`addr`
+以十进制记录字节地址。`ar`、`r` 是外部读地址和读数据握手，`pending` 是读在途数。
+以下拍号来自仿真，和[板上汇总计数](plan.md#矩阵乘的缓存行分工)分开看。
+
+| 观察点 | `layout_base` | `layout_both` |
+|---|---|---|
+| W0–W3 各自首次读 A 的地址 | 0x1000、0x1020、0x1040、0x1060 | 0x1000、0x1040、0x1080、0x10c0 |
+| L1 接受这四笔的拍号 | 63、105、110、152 | 63、66、69、72 |
+| 前四次 AR 握手 | 66、113、160、207 | 66、69、72、75 |
+| 第一次 R 握手 | 104 | 104 |
+| 屏障释放 `release` | 24,164 | 11,468 |
+| 屏障前 / 后 `set_block` 为 1 的拍数 | 19,968 / 10,980 | 0 / 0 |
+| 含结束写回的核内周期 | 104,166 | 85,093 |
+
+前两列地址都在递增，关键在于 64 B 边界。对照组中 W1 要的半行正在随 W0 的请求填充。
+第 104 拍第一笔 R 到达，下一拍才能接 W1。该请求命中刚填好的行，第二笔 AR 对应 W2。
+独占行组的第一次 R 也在第 104 拍返回，但这时已经发出四笔 AR。再看屏障之后，
+两组均只写 C，仍各有 256 次 AR。这是 L1 写分配引起的读流量。
+
+**上板和离线重放**　按 §2.8 准备文件时，额外复制 `build/bench-layout/report.csv`
+和 `build/bench-layout/<形状>/<线程数>/latency-20/<程序>/<程序>.bin`。复测时给
+`board_bench.py` 和 `compare_board.py` 都加 `--layout`，使用一套独立的结果目录。
+它们会保留 4×4 的标定程序和每组原来的 `rowmajor`，便于比较展开循环本身的影响。
+也可直接重放已提交的整套数据。
+
+```bash
+make -j3 board-check
+python3 sw/tests/replay_board.py build docs/r7/layout.csv build/replay-layout --layout
 ```
