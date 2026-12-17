@@ -104,7 +104,8 @@ if {![get_property IS_ENABLED $rule] || [get_property SEVERITY $rule] ne "Error"
 }
 report_drc -checks $rule -file hdpr5.rpt
 report_route_status -file route.rpt
-report_timing_summary -delay_type min_max -max_paths 3 -file timing.rpt
+# 报告保留未指定外部延迟的实际引脚名，便于和同一平台的锁定设计逐项比对。
+report_timing_summary -check_timing_verbose -delay_type min_max -max_paths 3 -file timing.rpt
 # 平台的 set_bus_skew 约束独立于建立、保持和脉宽汇总。
 report_bus_skew -file bus_skew.rpt
 report_utilization -slr -file slr.rpt

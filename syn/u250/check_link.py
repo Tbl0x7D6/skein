@@ -129,10 +129,15 @@ def resources(path):
 
 def timing(path):
     text = path.read_text()
-    require("All user specified timing constraints are met." in text and "checking no_clock (0)" in text
-            and "checking unconstrained_internal_endpoints (0)" in text, f"{path} 时序或内部时钟约束未通过")
+    require("All user specified timing constraints are met." in text, f"{path} 时序未通过")
+    # Vivado 同时在目录和正文里写检查结果。某一处的零不能掩盖另一处的非零。
+    for name in ("no_clock", "unconstrained_internal_endpoints"):
+        counts = re.findall(rf"checking {name} \((\d+)\)", text)
+        require(counts and set(counts) == {"0"}, f"{path} 缺少 {name} 或存在未约束的内部路径")
     summary = text.split("WNS(ns)", 1)[1].splitlines()[2].split()
-    return dict(wns=float(summary[0]), whs=float(summary[4]), wpws=float(summary[8]))
+    slack = dict(wns=float(summary[0]), whs=float(summary[4]), wpws=float(summary[8]))
+    require(all(v >= 0 for v in slack.values()), f"{path} 建立、保持或脉宽检查未通过")
+    return slack
 
 
 def physical(out):
@@ -141,14 +146,13 @@ def physical(out):
             "可重配置区域的 HDPR-5 复核未通过")
     skew = (out / "bus_skew.rpt").read_text()
     margins = [float(v) for v in re.findall(r"Slack \(MET\)\s*:\s*([-0-9.]+)ns", skew)]
-    require("VIOLATED" not in skew and (margins or "No bus skew constraints" in skew),
+    require("VIOLATED" not in skew and (min(margins) >= 0 if margins else "No bus skew constraints" in skew),
             "总线偏斜约束未通过或报告不完整")
     slack = timing(out / "timing.rpt")
     with (out / "paths.tsv").open() as src:
         paths = {r["path"]: r for r in csv.DictReader(src, delimiter="\t")}
     wns, whs = (float(paths[k]["slack_ns"]) for k in ("setup", "hold"))
-    require(min(slack.values()) >= 0 and (wns, whs) == (slack["wns"], slack["whs"]),
-            "建立、保持或脉宽检查未通过，或路径与时序报告不符")
+    require((wns, whs) == (slack["wns"], slack["whs"]), "路径与时序报告不符")
     route = (out / "route.rpt").read_text()
     routed = int(re.search(r"fully routed nets\.+\s*:\s+(\d+)", route)[1])
     total = int(re.search(r"routable nets\.+\s*:\s+(\d+)", route)[1])
@@ -188,6 +192,8 @@ def audit(link, checkpoint, out):
                         Path(__file__).resolve().with_name("report_link.tcl"), "-tclargs", checkpoint],
                        cwd=out, stdout=log, stderr=subprocess.STDOUT, check=True)
     info.update(physical(out))
+    require(all(info[key] == value for key, value in info["vpp_timing"].items()),
+            "重开布线检查点得到的全局时序余量与 v++ 导出的报告不同")
     # Vivado 以 ps 表示周期，例如 150 MHz 的生成时钟在报告中为 6.666 ns。
     require(abs(float(info["placement"]["period_ns"]) - 1000/info["mhz"]) <= 0.002,
             "CU 触发器的布线约束与 xclbin 时钟不同")

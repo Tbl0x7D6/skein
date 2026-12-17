@@ -452,15 +452,17 @@ sudo sw/runtime/skein_run --xclbin build/u250_150/skein.xclbin \
 - `--connectivity.slr` 指定 CU 的区域，`--connectivity.sp` 选择数据通道。
   P6 镜像的 `device_topology` 把 `DDR[0..3]` 分别标为 SLR0–3。
   `link_slr2.cfg` 指定 CU 在 SLR2、数据走 `DDR[1]`。只看配置不能断定路径局限在
-  同一区域，实际跨区连线需查带平台的布线报告，见[计划 R7](plan.md#r7-单核选型与上板)。
+  同一区域，实际跨区连线需查带平台的布线报告，见[R7.2 的路径实例](plan.md#r72-同频链接与跨区路径)。
 - P6.3 把 CU 钉在 SLR0 时，那里已有 XDMA、互连和时钟逻辑，512 位 AXI 布线出现
   6 级拥塞。换形状、bank 或平台版本后，用实际布线结果重新检查热点。
 - 板上有 16 GB × 4 个 bank（bank3 报成 MEM_DRAM）+ 4 × 128 KB PLRAM，v0.1 只用其中
   一个 bank。主机把 BO 地址写进 `GMEM_BASE`（0x30/0x34）告诉核，所以换 bank 不用改
   RTL。BO 由 XRT 按 kernel 的 `sp` 映射分配。此平台 bank1 的起点为
   `0x5000000000`，bank2 为 `0x6000000000`，每次以 `bo.address()` 为准。
-- 平台 shell 占掉约 15% 资源，U250 留给用户的是 1,488,120 LUT / 10,634 DSP（空闲
-  SLR2/SLR3 的 LUT/BRAM 都在这个预算里，钉 SLR 只是选地方放）。
+- 该平台的 `platforminfo` 给出用户可用预算 1,488,120 LUT、10,634 DSP。其中 SLR2 有
+  419,160 LUT、838,320 FF、660 个 BRAM 和 2,994 个 DSP。预算还受预留区域和禁止放置
+  的站点影响。实际静态逻辑用量查完整链接的 `impl_1_full_util_routed.rpt` 的 `Fixed` 列。
+  估算在一个 SLR 里还能放几个核时，先扣掉该区互连和内存子系统占用，再看局部拥塞。
 
 ### 2.5 上板调试顺序
 
@@ -575,6 +577,21 @@ done
 避免查到这张网上留在本地的分支。用内存子系统的 BD 确认 SmartConnect 的 S00 接主机，
 S01 接 CU。`s01.rpt` 只查跨区驱动或负载接到 S01 内部级的路径，不含纯主机路径和
 共用输出级内部的路径。拥塞级别描述的是某个阶段的窗口，最终有无未布通的网看 `route.rpt`。
+
+**时序检查覆盖到哪里**　`check_link.py` 核对 v++ 导出的完整设计时序和重新打开 DCP
+后的三项最差余量，检查 `no_clock` 和 `unconstrained_internal_endpoints` 在报告目录、
+正文中都为零。外部端口要另查 `timing.rpt` 的 `no_input_delay` 和 `no_output_delay`。
+对相同平台的 `hw_bb_locked.dcp` 运行以下 Vivado 命令，逐个比较名字。
+
+```tcl
+open_checkpoint hw_bb_locked.dcp
+check_timing -verbose -file locked_checks.rpt
+```
+
+R7 的锁定设计有 10 个输入和 8 个输出未指定外部延迟，包括平台管理、PCIe 复位、
+QSFP 控制、UART 等端口。DDR[1] 与它一致，DDR[2] 多一个输出 `io_ddr4_02_reset_n`，
+由 DDR 控制器 PHY 的复位输出缓冲驱动。记录中保留这些提示。内部时序收敛和真机校验
+各有其适用范围，不能据此保证这些外部引脚在任意板级条件下都满足时序。
 
 **测试程序**　用同一提交在有 Verilator 和 Cargo 的机器上执行 `make -j3 board-check`。
 它会跑 `make bench-shapes`，再用 RTL 计数和人为错误测试检查器。若需跨机器复测，

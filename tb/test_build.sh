@@ -12,6 +12,28 @@ cd "$tmp"
 export PATH="$tmp/bin:$PATH"
 unset MAKEFLAGS MFLAGS MAKEOVERRIDES BUILD XO VIVADO BUILD_RC LINK_RC IMPL_MSHRS IMPL_SHAPES IMPL_PERIOD
 
+# Vivado 在目录和正文里各写一次内部约束检查。任意一处非零都不能放行。
+PYTHONPATH=syn/u250 python3 - <<'PY'
+from check_link import timing
+from pathlib import Path
+
+path = Path("timing.rpt")
+checks = "checking no_clock (0)\nchecking unconstrained_internal_endpoints (0)\n"
+summary = "WNS(ns)\n-------\n0.05 0 0 32 0.01 0 0 32 0.0 0 0 32\nAll user specified timing constraints are met."
+path.write_text(checks * 2 + summary)
+if timing(path) != dict(wns=0.05, whs=0.01, wpws=0):
+    raise ValueError("时序摘要解析错误")
+for invalid in (checks + checks.replace("clock (0)", "clock (1)") + summary,
+                checks.replace("endpoints (0)", "endpoints (5)") + checks + summary,
+                checks * 2 + summary.replace("0.01", "-0.01"), summary):
+    path.write_text(invalid)
+    try:
+        timing(path)
+    except ValueError:
+        continue
+    raise ValueError("接受了错误的时序或约束报告")
+PY
+
 # 已构建时不重编。改头文件或核内检查器后，各种模型都应带断言重编。
 for model in obj_core/tb_core obj_core_trace/tb_core_trace obj_protocol_coal/tb_protocol obj_4x8/tb_core obj_8x4/tb_core \
              obj_mshr1/tb_core obj_protocol_mshr2/tb_protocol; do
