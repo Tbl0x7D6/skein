@@ -15,7 +15,11 @@ R4 [缩短取指流水](docs/plan.md#r4-取指与调度)，普通指令的同一
 5 拍减到 4 拍。4 个 warp 已能填满纯算术的发射口。
 R5 [分开调度共享和全局访存](docs/plan.md#r5-共享内存与访存调度)。共享内存每拍能接一轮，
 另一条 warp 等 DDR 时仍可读写。4×4 混合程序在 AXI 额外延迟 20 拍时从 18,317 拍降到
-16,317 拍。这里和后文的 R5 周期都来自 RTL 仿真。
+16,317 拍。
+R6 [允许不同 warp 的 L1 缺失重叠](docs/plan.md#r6-验收记录)，默认保留 4 个缺失记录项
+（MSHR）。4×4 跑相同的独立行向量加，AXI 额外延迟 80 拍时，从 1 项到 4 项，
+核内周期从 21,746 降至 12,545。四个 warp 若访问同一行，实际读峰值仍是 1。
+这些周期来自 RTL 仿真，R6 的平台链接和板测计划见 [R7](docs/plan.md#r7-单核选型与上板)。
 
 ## 快速上手
 
@@ -39,7 +43,8 @@ make wave CASE=cases/directed/sum.toml                          # 跑单个 case
 make synth SYN_LANES=4                                           # Vivado 独立综合到 opt_design
 make impl                                                       # Vivado 独立布局布线 SK_afu，默认 4×4、5 ns
 make m5                                                          # M5 对照：base / coal / full 三种内存配置
-make bench                                                       # 4×4 运行 14 个程序，扫描三档 AXI 延迟，另验随机矩阵
+make mshr                                                        # 4×4 对比 1、2、4 项，检查并发、背压、错误与重启
+make bench                                                       # 4×4 运行 16 个程序，扫描三档 AXI 延迟，另验随机矩阵
 make fetch                                                       # 包含 bench，逐拍检查 1–4 个活跃 warp 的发射
 make bench-4x8                                                   # 4×8，比较 16 和 32 线程平分同样的工作
 make -j4 regress                                                # Rust、RTL lint、对拍、协议、形状、取指、访存、基准和构建检查
@@ -65,8 +70,12 @@ sudo sw/runtime/skein_run --xclbin <xclbin> --image <vecadd.bin> --workload veca
 [波形示例](docs/practice.md#191-用波形核对计数)区分发射空拍、译码重发和可重叠的访存等待。
 
 执行 `make lsu` 后，对照[两条 warp 的程序](cases/directed/lsu_overlap.s)查看
-`build/lsu/lsu_overlap-20.csv` 和 `lsu_overlap-7.csv`。前者的第 47 拍 W0 仍在等 R，
-后者同一拍 W0 和 W1 都写回。信号含义见[工程手册](docs/practice.md#192-两条-warp-怎样共用写口)。
+`build/lsu/lsu_overlap-20.csv` 和 `lsu_overlap-2.csv`。前者第 47 拍 W0 收到 R，W1 完成
+第三次共享读。后者第 31 拍两个 warp 一起写回。见[工程手册](docs/practice.md#192-两条-warp-怎样共用写口)。
+
+执行 `make mshr` 后，打开 `build/mshr/report.md`，比较原程序 `vecadd_stream` 和
+[每个 warp 独占一行的版本](cases/kernels/vecadd/lines.s)。再对照 `build/mshr/1/lines.csv`
+和 `build/mshr/4/lines.csv` 的 `ar`、`r`、`pending` 列，数一数[第一笔数据回来前还能发几笔读](docs/practice.md#193-怎样量出真实在途数)。
 
 `make rtl-sim` 默认对拍 52 个用例。测试台通过 AXI-Lite 写入程序和参数、启动、
 轮询完成并读回状态。每项结果的 `cycles` 包含轮询开销。加 `--stats` 可看核内
