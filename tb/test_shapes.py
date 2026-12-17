@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 from lsu_masks import check_masks
+from global_masks import check_global
 
 
 def check(output, shape, tb):
@@ -165,6 +166,7 @@ status = "OK"
             raise ValueError(f"{shape} 别名用例 {key} 应为 {count * warps}")
     print(f"{shape} 全部 {capacity} 个线程编号、末 warp 异常坐标、共享访存和性能计数正确", flush=True)
     check_masks(output / "masks", runner, lanes, warps)
+    check_global(output / "global", runner, lanes, warps)
 
 
 if __name__ == "__main__":

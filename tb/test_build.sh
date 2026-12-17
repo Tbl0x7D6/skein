@@ -9,18 +9,25 @@ mkdir -p "$tmp/sw/runtime" "$tmp/bin"
 cp sw/runtime/skein_abi.h "$tmp/sw/runtime/"
 cd "$tmp"
 export PATH="$tmp/bin:$PATH"
-unset MAKEFLAGS MFLAGS MAKEOVERRIDES BUILD XO VIVADO BUILD_RC LINK_RC
+unset MAKEFLAGS MFLAGS MAKEOVERRIDES BUILD XO VIVADO BUILD_RC LINK_RC IMPL_MSHRS IMPL_SHAPES IMPL_PERIOD
 
 # 已构建时不重编。改头文件或核内检查器后，各种模型都应带断言重编。
-for model in obj_core/tb_core obj_core_trace/tb_core_trace obj_protocol_coal/tb_protocol obj_4x8/tb_core; do
+for model in obj_core/tb_core obj_core_trace/tb_core_trace obj_protocol_coal/tb_protocol obj_4x8/tb_core \
+             obj_mshr1/tb_core obj_protocol_mshr2/tb_protocol; do
     mkdir -p "build/${model%/*}"
     touch "build/$model"
     make -q "build/$model"
     make -n -W rtl/SK_config.vh "build/$model" | grep 'verilator --cc' >/dev/null
-    for checker in tb/tb_fetch_checks.sv tb/tb_lsu_checks.sv; do
+    for checker in tb/tb_fetch_checks.sv tb/tb_lsu_checks.sv tb/tb_global_checks.sv; do
         make -n -W "$checker" "build/$model" >checker.log
         grep -e '--assert' checker.log >/dev/null
         grep -F "$checker" checker.log >/dev/null
+    done
+done
+for depth in 1 2 4; do
+    for model in "obj_mshr$depth/tb_core" "obj_protocol_mshr$depth/tb_protocol"; do
+        make -n -W rtl/SK_config.vh "build/$model" >model.log
+        grep -F -- "-DSK_L1_MSHRS=$depth " model.log >/dev/null
     done
 done
 make -n build/obj_regfile/tb_regfile | grep 'verilator --binary.*--assert' >/dev/null
@@ -50,6 +57,13 @@ if make bench-4x8 CARGO=false >bench-4x8.log 2>&1; then echo 'bench-4x8 漏报�
 for report in build/bench-4x8/{16,32}/report.{md,csv}; do
     test ! -e "$report"
 done
+mkdir -p build/mshr build/obj_protocol_mshr1
+printf '#!/bin/sh\nexit 0\n' >build/obj_protocol_mshr1/tb_protocol
+chmod +x build/obj_protocol_mshr1/tb_protocol
+touch build/mshr/report.{md,csv}
+if make mshr-1 CARGO=false >mshr.log 2>&1; then echo 'mshr 漏报对拍失败'; exit 1; fi
+test ! -e build/mshr/report.md
+test ! -e build/mshr/report.csv
 
 cat > bin/vivado <<'PY'
 #!/usr/bin/env python3
@@ -62,8 +76,13 @@ import re
 if any(p.endswith("/impl_afu.tcl") for p in sys.argv):
     shape, period, *sources = sys.argv[sys.argv.index("-tclargs") + 1:]
     out = Path.cwd()
+    depth = ""
+    if sources[0] == "-mshrs":
+        _, depth, *sources = sources
+        assert depth in ("1", "2", "4")
     root = Path(sources[0]).parents[1]
-    assert out == root / "build" / "impl" / f"{period}ns" / shape
+    base = root / "build" / "impl" / f"{period}ns"
+    assert out == (base / f"mshr{depth}" if depth else base) / shape
     expected = root / "rtl/core" / "SK_regfile.sv"
     assert [Path(s) for s in sources if s.endswith("/SK_regfile.sv")] == [expected]
     assert all(Path(s).is_file() for s in sources)
@@ -100,6 +119,8 @@ chmod +x bin/vivado bin/v++
 make -j2 impl VIVADO=vivado IMPL_SHAPES="4x8 8x4" IMPL_PERIOD=6.667 >impl.log
 grep -Fx '4x8 6.667' impl.log >/dev/null
 grep -Fx '8x4 6.667' impl.log >/dev/null
+make impl VIVADO=vivado IMPL_MSHRS=2 >/dev/null
+test -f build/impl/5.000ns/mshr2/4x4/summary.txt
 if make impl VIVADO=false IMPL_SHAPES=4x8 IMPL_PERIOD=6.667 >impl.log 2>&1; then
     echo '漏报实现失败'
     exit 1

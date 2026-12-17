@@ -8,7 +8,8 @@ VIVADO ?= $(firstword $(wildcard /tools/Xilinx/Vivado/*/bin/vivado) vivado)
 SYN_LANES ?= 4 8 16
 IMPL_SHAPES ?= 4x4
 IMPL_PERIOD ?= 5.000
-IMPL_DIR := $(BUILD)/impl/$(IMPL_PERIOD)ns
+IMPL_MSHRS ?=
+IMPL_DIR := $(BUILD)/impl/$(IMPL_PERIOD)ns$(if $(IMPL_MSHRS),/mshr$(IMPL_MSHRS))
 IMPL_JOBS := $(addprefix impl-,$(IMPL_SHAPES))
 KERNEL := $(basename $(notdir $(SRC)))
 RTL_SRCS := rtl/SK_pkg.sv $(wildcard rtl/lib/*.sv rtl/core/*.sv rtl/mem/*.sv rtl/sched/*.sv rtl/perf/*.sv rtl/top/*.sv)
@@ -17,7 +18,10 @@ MEM_MODES := base coal full
 MEM_DEFS_base := -DSK_COALESCE=0 -DSK_L1=0
 MEM_DEFS_coal := -DSK_COALESCE=1 -DSK_L1=0
 MEM_DEFS_full :=
-CORE_CHECKS := tb/tb_fetch_checks.sv tb/tb_lsu_checks.sv
+MSHR_DEPTHS := 1 2 4
+MSHR_JOBS := $(addprefix mshr-,$(MSHR_DEPTHS))
+$(foreach d,$(MSHR_DEPTHS),$(eval MEM_DEFS_mshr$(d) := -DSK_L1_MSHRS=$(d)))
+CORE_CHECKS := tb/tb_fetch_checks.sv tb/tb_lsu_checks.sv tb/tb_global_checks.sv
 TB_SRCS  := tb/tb_top.sv tb/tb_axi_mem.sv tb/tb_axil_host.sv $(CORE_CHECKS)
 PROTOCOL_SRCS := tb/tb_protocol_checks.sv $(CORE_CHECKS) tb/tb_protocol.cpp
 TB_DEPS  := $(RTL_SRCS) $(RTL_HEADERS) $(TB_SRCS) tb/tb_core.cpp sw/runtime/skein_abi.h Makefile
@@ -31,7 +35,7 @@ CASE     ?=
 WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
 .PHONY: help asm sim test lint rtl-lint rtl-sim regfile lsu protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare regress clean
-.PHONY: bench bench-prepare bench-4x8 bench-4x8-prepare fetch lsu-xsim
+.PHONY: mshr $(MSHR_JOBS) mshr-prepare bench bench-prepare bench-4x8 bench-4x8-prepare fetch lsu-xsim
 
 help:
 	@echo "make asm [SRC=...]   汇编 kernel 到 $(BUILD)/<kernel>.bin"
@@ -48,13 +52,14 @@ help:
 	@echo "make tb-trace        编译带 FST 波形的模型：tb_core_trace --dump-wave <file.fst>"
 	@echo "make wave            跑单个 case 并存波形：make wave CASE=cases/directed/sum.toml"
 	@echo "make synth           SK_core 按 lane 数扫综合（SYN_LANES=\"4 8 16\"），报告在 $(BUILD)/syn/"
-	@echo "make impl            U250 SK_afu 独立布局布线，IMPL_SHAPES=\"$(IMPL_SHAPES)\" IMPL_PERIOD=$(IMPL_PERIOD) ns"
+	@echo "make impl            U250 SK_afu 独立布局布线，IMPL_SHAPES=\"$(IMPL_SHAPES)\" IMPL_PERIOD=$(IMPL_PERIOD) ns [IMPL_MSHRS=1/2/4]"
 	@echo "make m5              跑 M5 对照（base/coal/full 三种配置），报告在 $(BUILD)/m5/report.txt"
 	@echo "make bench           4×4 固定工作量、AXI 0/20/80 拍和随机矩阵，报告在 $(BUILD)/bench/"
+	@echo "make mshr            4×4 的 1、2、4 项缺失队列对照、连续启动、错误和随机掩码，报告在 $(BUILD)/mshr/"
 	@echo "make bench-4x8       4×8 以 16、32 线程平分相同工作量，报告在 $(BUILD)/bench-4x8/"
 	@echo "make fetch           运行 bench，再逐拍检查 1–4 个 warp 的发射序列，记录在 $(BUILD)/fetch/"
 	@echo "make build-check     检查构建依赖、失败退出码和打包脚本，无需 Vivado"
-	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + lsu + protocol + shapes + fetch + bench-4x8 + build-check"
+	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + lsu + protocol + shapes + fetch + bench-4x8 + mshr + build-check"
 	@echo "make clean           清理构建产物"
 
 $(BUILD):
@@ -116,7 +121,7 @@ regfile: $(BUILD)/obj_regfile/tb_regfile
 $(IMPL_JOBS): impl-%: syn/impl_afu.tcl
 	@mkdir -p $(IMPL_DIR)/$*
 	cd $(IMPL_DIR)/$* && $(VIVADO) -mode batch -nojournal -source $(abspath $<) \
-	    -tclargs $* $(IMPL_PERIOD) $(abspath $(RTL_SRCS))
+	    -tclargs $* $(IMPL_PERIOD) $(if $(IMPL_MSHRS),-mshrs $(IMPL_MSHRS)) $(abspath $(RTL_SRCS))
 
 impl: $(IMPL_JOBS)
 	@test -n "$(strip $(IMPL_SHAPES))" || { echo "IMPL_SHAPES 不能为空"; exit 1; }
@@ -188,6 +193,21 @@ bench-4x8: bench-4x8-prepare $(BUILD)/obj_4x8/tb_core
 	        --warps 8 --threads $$threads --out $(BUILD)/bench-4x8/$$threads || exit 1; \
 	done
 
+# 深度进入目标路径，防止把不同宏配置编译成同一份二进制。各深度共用同一套 R1 测试。
+$(BUILD)/obj_mshr%/tb_core: $(TB_DEPS) | $(BUILD)
+	verilator --cc --exe --build -j 4 -Wall --assert --top-module $(TB_TOP) -Irtl -Itb $(MEM_DEFS_mshr$*) \
+	    -Mdir $(@D) -o tb_core $(RTL_SRCS) $(TB_SRCS) tb/tb_core.cpp
+
+mshr-prepare:
+	@rm -f $(BUILD)/mshr/report.csv $(BUILD)/mshr/report.md
+
+$(MSHR_JOBS): mshr-%: mshr-prepare $(BUILD)/obj_mshr%/tb_core $(BUILD)/obj_protocol_mshr%/tb_protocol
+	$(BUILD)/obj_protocol_mshr$*/tb_protocol mshr$*
+	CARGO=$(CARGO) python3 cases/bench/run.py --rtl-tb $(BUILD)/obj_mshr$*/tb_core --out $(BUILD)/mshr/$*
+
+mshr: $(MSHR_JOBS)
+	CARGO=$(CARGO) python3 tb/test_mshr.py $(BUILD)
+
 fetch: bench
 	python3 tb/test_fetch.py $(RTL_TB) $(BUILD)/bench/latency-20/alu/alu.bin $(BUILD)/fetch
 
@@ -208,7 +228,7 @@ lsu-xsim: rtl/SK_pkg.sv rtl/core/SK_lsu_queue.sv rtl/core/SK_lsu.sv tb/tb_lsu_x.
 build-check:
 	bash tb/test_build.sh
 
-regress: lint test rtl-lint rtl-sim regfile lsu protocol shapes fetch bench-4x8 build-check
+regress: lint test rtl-lint rtl-sim regfile lsu protocol shapes fetch bench-4x8 mshr build-check
 
 clean:
 	rm -rf $(BUILD) obj_dir tools/target

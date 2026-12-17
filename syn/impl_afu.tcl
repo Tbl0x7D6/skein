@@ -1,5 +1,5 @@
 # U250 单核独立实现。由 make impl 在每个配置自己的输出目录内运行。
-# -tclargs <lanes>x<warps> <period_ns> <SK_pkg.sv> <sources...>
+# -tclargs <lanes>x<warps> <period_ns> ?-mshrs 1|2|4? <SK_pkg.sv> <sources...>
 
 proc usage {file label} {
     set fd [open $file r]
@@ -63,9 +63,15 @@ proc report_lsu_paths {} {
 }
 
 proc implement {shape period sources} {
+    set depth default
+    if {[lindex $sources 0] eq "-mshrs"} {
+        set depth [lindex $sources 1]
+        if {$depth ni {1 2 4}} { error "Expected -mshrs 1, 2 or 4" }
+        set sources [lrange $sources 2 end]
+    }
     if {[llength $sources] < 2 || ![regexp {^([1-9][0-9]*)x([1-9][0-9]*)$} $shape -> lanes warps]
         || ![regexp {^[0-9]+(\.[0-9]+)?$} $period] || $period <= 0} {
-        error "Usage: impl_afu.tcl -tclargs <lanes>x<warps> <period_ns> <SK_pkg.sv> <sources...>"
+        error "Usage: impl_afu.tcl -tclargs <lanes>x<warps> <period_ns> ?-mshrs 1|2|4? <SK_pkg.sv> <sources...>"
     }
     # bank 索引和轮询指针靠截位回绕。掩码装入 32 位 GPR，SHAPE 的 warp 数占 8 位。
     if {$lanes < 2 || $lanes > 32 || ($lanes & ($lanes - 1)) ||
@@ -81,6 +87,7 @@ proc implement {shape period sources} {
     set defs [open defines.sv w]
     puts $defs "`define SK_NUM_LANES $lanes"
     puts $defs "`define SK_NUM_WARPS $warps"
+    if {$depth ne "default"} { puts $defs "`define SK_L1_MSHRS $depth" }
     close $defs
     set xdc [open timing.xdc w]
     puts $xdc "create_clock -period $period -name aclk \[get_ports ap_clk\]"
@@ -115,7 +122,12 @@ proc implement {shape period sources} {
     report_fetch_paths
     report_lsu_paths
 
-    set summary "SK_afu $part $shape $period ns Vivado [version -short]"
+    # 看 L1 预约比较、行缓冲和写回标签到 RF 的实际路径。
+    set l1 [get_cells -hierarchical -filter {NAME =~ */u_l1/* && IS_SEQUENTIAL}]
+    report_timing -to $l1 -max_paths 5 -file l1_in.rpt
+    report_timing -from $l1 -max_paths 5 -file l1_out.rpt
+
+    set summary "SK_afu $part $shape $period ns MSHRs=$depth Vivado [version -short]"
     foreach {scope rpt} {AFU route_util.rpt RF regfile_util.rpt} {
         append summary "\n  $scope"
         foreach {key label} {LUT {CLB LUTs} LUTRAM {LUT as Distributed RAM} FF {Register as Flip Flop}
