@@ -14,6 +14,27 @@ def table(path):
         return list(csv.DictReader(f, delimiter="\t"))
 
 
+def memory_luts(path, banks, bridge, total):
+    """分开统计两个目标互连、d11 的上游互连和用户区内的 DDR[2] 控制器。"""
+    rows = ([v.strip() for v in line.split("|")] for line in path.read_text().splitlines() if line.startswith("|"))
+    header = next(row for row in rows if "Instance" in row)
+    name, attr, lut = (header.index(k) for k in ("Instance", "PR Attribute", "Total LUTs"))
+    cells = [r for r in rows if len(r) == len(header) and r[attr] == "Reconfigurable"]
+
+    def usage(instance, present=True):
+        matches = [int(r[lut]) for r in cells if r[name] == instance]
+        require(len(matches) == int(present), f"{path} 的 {instance} 与预期连接不符")
+        return sum(matches)
+
+    parts = dict(d1_interconnect_lut=usage("interconnect_m00_axi_mem00", "1" in banks),
+                 d2_interconnect_lut=usage("interconnect_ddr4_mem01", "2" in banks),
+                 bridge_lut=usage("interconnect_slr2_m00_axi_mem00", bridge))
+    require(sum(parts.values()) == usage("interconnect"), f"{path} 互连 LUT 未对应到端口")
+    parts["ddr2_controller_lut"] = usage("ddr4_mem01", "2" in banks)
+    require(sum(parts.values()) <= total == usage("memory_subsystem"), f"{path} 内存层次与面积不符")
+    return parts
+
+
 def read(link):
     audit = link / "audit"
     manifest = audit / "manifest.json"
@@ -54,6 +75,7 @@ def read(link):
         report[f"cu{i}_placed"] = unit["placement"][unit["slr"].lower()] if unit else ""
     for name, area in {**info["area"], "full": info["full_area"]}.items():
         report.update({f"{name}_{k}": v for k, v in area.items()})
+    report.update(memory_luts(audit/"hierarchy.rpt", banks, label == "d11", report["memory_lut"]))
     slr = (audit/"slr.rpt").read_text()
     lut = re.search(r"\| CLB LUTs\s*\|" + r"\s*(\d+)\s*\|"*4, slr).groups()
     require(sum(map(int, lut)) == report["full_lut"], "四个 SLR 的 LUT 和与完整设计不一致")

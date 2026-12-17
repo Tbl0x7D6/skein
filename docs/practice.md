@@ -909,6 +909,9 @@ python3 syn/u250/report_grid.py "$base/physical" "$base"/links/*/
 local 的 CU2 在 `0x1010000`，CU1 在 `0x1410000`。数据通路再从 `ulp.bd` 的
 `S04_AXI`、`S05_AXI` 追进内存子系统的 BD，确认中间有没有汇合。
 `physical/links.csv` 汇总 CU、用户分区、内存子系统和整卡资源，以及 SLL 和跨区信号。
+`d1_interconnect_lut`、`d2_interconnect_lut` 和 `bridge_lut` 合起来是数据互连的 LUT。
+启用 DDR[2] 时，用户分区还包含 `ddr2_controller_lut` 这一份控制器和 PHY。
+这四项都已经计入 `memory_lut`，后者还包括控制等开销。它们也都包含在 `region_lut` 内。
 `physical/paths.csv` 按时序组列出最差的建立和保持路径。在 `kernel1_setup`、
 `kernel2_setup` 看核相关路径，`setup` 可能落在静态平台。
 
