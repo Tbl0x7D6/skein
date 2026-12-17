@@ -22,7 +22,9 @@ def reject(fn):
 def test(build):
     root = build / "grid"
     model = json.loads((root / "report.json").read_text())
-    unit = dict(name="SK_afu_1", control=0x1410000, slr="SLR2", bank=2, base=0x6000000000, size=16 << 30)
+    placed = dict(slr0="0", slr1="0", slr2="10", slr3="0")
+    unit = dict(name="SK_afu_1", control=0x1410000, slr="SLR2", bank=2, base=0x6000000000, size=16 << 30,
+                placement=placed)
     other = dict(unit, name="SK_afu_2", control=0x1411000)
     timing = dict(wns=0.05, whs=0.01, wpws=0)
     info = dict(uuid="unit-test", xclbin_sha256="unit-test", shape="8x4", mhz=200, requested_mhz=200,
@@ -32,7 +34,8 @@ def test(build):
     reject(lambda: validate_link(dict(info, whs=-0.01)))
     reject(lambda: validate_link(dict(info, vpp_timing={})))
     for bad in ([unit], [other, unit], [unit, dict(other, control=unit["control"])],
-                [dict(unit, bank=1), other], [unit, dict(other, slr="SLR1")]):
+                [dict(unit, bank=1), other], [unit, dict(other, slr="SLR1")],
+                [unit, dict(other, placement=dict(placed, slr1="1"))]):
         reject(lambda: validate_link(dict(info, cus=bad)))
     for count in (1, 2):
         for guard in (True, False):
@@ -102,10 +105,21 @@ def test(build):
     reject(lambda: check(split))
     info["cus"][1] = dict(other, bank=1, base=0x5000000000)
     validate_link(info)
-    local = dict(info, cus=[unit, dict(info["cus"][1], slr="SLR1", control=0x1010000)])
+    local = dict(info, cus=[unit, dict(info["cus"][1], slr="SLR1", control=0x1010000,
+                                      placement=dict(placed, slr1="10", slr2="0"))])
     validate_link(local)
     if topology(local) != "local" or topology(info) != "d21":
         raise ValueError("双通道的两种放置没有分开")
+    local1 = dict(local["cus"][1], name="SK_afu_1")
+    local2 = dict(local["cus"][1], control=0x1011000)
+    same = dict(info, cus=[local1, local2])
+    solo = dict(info, **local1)
+    del solo["cus"]
+    validate_link(same)
+    validate_link(solo)
+    if topology(same) != "d11s1" or topology(solo) != "d1s1":
+        raise ValueError("没有分开同一 DDR[1] 的两种放置")
+    reject(lambda: validate_link(dict(info, cus=[local1, info["cus"][1]])))
     check(split)
     # 两个核的计数共用一次启动区间。DDR[1] 只接第二个核（满块 + 13 个字）。
     info["area"] = dict(cu=dict(lut=40000), region=dict(lut=80000))
@@ -132,6 +146,15 @@ def test(build):
         raise ValueError("加速比、扩展效率或单核基准错误")
     reject(lambda: normalize(comparison + [pair]))
     reject(lambda: normalize([comparison[2], dict(pair, words=1)]))
+    near = dict(pair, design="d11s1")
+    two = dict(pair, design="local", mode="two")
+    reject(lambda: normalize(comparison + [near]))
+    normalize(comparison + [two])
+    if two["baseline"] != "d1":
+        raise ValueError("缺少同区单核时，CU2 应按 DDR[1] 配对")
+    normalize(comparison + [near, two, row("d1s1", 200, 450)])
+    if near["run_speedup"] != 1.8 or two["baseline"] != "d1s1" or pair["baseline"] != "d2":
+        raise ValueError("同区双核与同区单核没有正确配对")
     biased = dict(pair, cut=1)
     normalize([comparison[2], biased, dict(pair, mode="serial", run_ns=550),
                dict(pair, mode="serial", cut=1, run_ns=500)])

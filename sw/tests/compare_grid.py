@@ -108,8 +108,15 @@ def normalize(rows):
     groups = {(r["design"], r["mhz"], r["program"], r["size"], r["mode"], r["cut"]): r for r in rows}
     require(len(groups) == len(rows), "重复的板测分组")
     for (label, freq, program, n, mode, cut), row in groups.items():
-        # 并行时用 CU1 所在的单核基准，两个独立通道统一相对 DDR[2]。单独测 CU2 时按它的通道。
-        ref = "d1" if label in ("d1", "d11") or (mode == "two" and label in ("d21", "local")) else "d2"
+        # 双通道并行统一相对 CU1 的 d2。单测 CU2 时按它的通道，有同区对照时优先用同区。
+        if label in ("d1s1", "d11s1") or (label == "local" and mode == "two"
+                                          and ("d1s1", freq, program, n, "one", 0) in groups):
+            ref = "d1s1"
+        elif label in ("d1", "d11") or (mode == "two" and label in ("d21", "local")):
+            ref = "d1"
+        else:
+            ref = "d2"
+        require((ref, freq, program, n, "one", 0) in groups, f"{freq} MHz {label} 缺少 {ref} 单核对照")
         base = groups[ref, freq, program, n, "one", 0]
         require(base["ops"] == row["ops"] and base["words"] == row["words"], "工作量不同")
         row["baseline"] = ref

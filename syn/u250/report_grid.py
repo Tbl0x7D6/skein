@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 
-from check_link import digest, physical, require
+from check_link import design_label, digest, physical, require
 
 
 def table(path):
@@ -23,7 +23,7 @@ def read(link):
     units = info.get("cus", [info])
     banks = "".join(str(u["bank"]) for u in units)
     slrs = "".join(u["slr"][-1] for u in units)
-    label = "local" if (banks, slrs) == ("21", "21") else "d"+banks
+    label = design_label(units)
     key = dict(design=label, mhz=info["mhz"], xclbin_sha256=info["xclbin_sha256"])
     require(info["shape"] == "8x4" and info["mhz"] == info["requested_mhz"], "核形状或频率不符")
     actual = [dict(name=u["name"], slr=u["slr"]) for u in units]
@@ -70,10 +70,15 @@ def read(link):
             static.add((r["net"], r["from"], r["to"]))
     loads = dict(re.findall(r"^Inter-SLR loads (\w+): (\d+)$", (audit/"vivado.log").read_text(), re.M))
     report.update(crossing_pairs=len(routes), static_pairs=len(static))
-    for group in ("crossing", "memory_or_cu", "s01", "s02"):
+    # 早先的单核和无汇合桥的链接未单列 bridge。d11 必须用新脚本重开检查点。
+    if label != "d11":
+        loads.setdefault("bridge", "0")
+    for group in ("crossing", "memory_or_cu", "s01", "s02", "bridge"):
+        require(group in loads, f"{link} 缺少 {group} 跨区报告，请重新运行 check_link.py")
         count = int(loads[group])
-        require(bool(count) == any(p["path"] == group+"_setup" for p in paths),
-                f"{group} 跨区负载和路径不一致")
+        for kind in ("setup", "hold"):
+            require(bool(count) == any(p["path"] == group+"_"+kind for p in paths),
+                    f"{group} 跨区负载和 {kind} 路径不一致")
         report[group+"_loads"] = count
     for k in ("uuid", "xo_sha256", "dcp_sha256", "bit_sha256", "bd_sha256", "memory_bd_sha256", "vpp_timing_sha256"):
         report[k] = info[k]

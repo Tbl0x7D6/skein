@@ -37,6 +37,14 @@ def group_bank(group):
     return group & 0xffff
 
 
+def placed_slr(unit):
+    # R7 的旧清单只有实际放置计数，R8 还保留了显式的 slr 约束。
+    regions = [f"SLR{i}" for i in range(4) if int(unit["placement"][f"slr{i}"]) > 0]
+    require(len(regions) == 1 and unit.get("slr", regions[0]) == regions[0],
+            "CU 的实际放置与 SLR 约束不符")
+    return regions[0]
+
+
 def add_suite(parser):
     extra = parser.add_mutually_exclusive_group()
     parser.set_defaults(suite="main")
@@ -200,6 +208,8 @@ def examine(out, name, info):
 
 def run(args):
     info = json.loads((args.link / "audit/manifest.json").read_text())
+    require("cus" not in info, "多 CU 镜像请用 grid_bench.py")
+    placed_slr(info)
     image = args.link / "skein.xclbin"
     require(min(info["wns"], info["whs"], info["wpws"]) >= 0 and info["mhz"] > 0
             and digest(image) == info["xclbin_sha256"],

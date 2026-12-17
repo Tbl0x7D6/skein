@@ -69,6 +69,23 @@ def metadata(image, out):
     return info, options
 
 
+def design_label(units):
+    # 按 CU 名称排序。仅看 bank 无法区分跨区和同区的两个 DDR[1] 对照。
+    labels = {
+        (("SLR2", 1),): "d1",
+        (("SLR2", 2),): "d2",
+        (("SLR1", 1),): "d1s1",
+        (("SLR2", 1), ("SLR2", 1)): "d11",
+        (("SLR2", 2), ("SLR2", 2)): "d22",
+        (("SLR2", 2), ("SLR2", 1)): "d21",
+        (("SLR2", 2), ("SLR1", 1)): "local",
+        (("SLR1", 1), ("SLR1", 1)): "d11s1",
+    }
+    topology = tuple((u["slr"], u["bank"]) for u in units)
+    require(topology in labels, f"未验证的 U250 拓扑 {topology}")
+    return labels[topology]
+
+
 def connectivity(out):
     """按 IP_LAYOUT 索引关联参数和 CU。SLR1 的 CU2 控制地址可能排在 CU1 前面。"""
     def section(name):
@@ -126,10 +143,7 @@ def connectivity(out):
             and len({u["control"] for u in units}) == count
             and values("--connectivity.sp") == [f"{u['name']}.m_axi_gmem:DDR[{u['bank']}]" for u in units],
             "CU 名、独立控制地址或 v++ 的 DDR 参数与实际连线不同")
-    topology = tuple((u["slr"], u["bank"]) for u in units)
-    require(topology in ((("SLR2", 1),), (("SLR2", 2),), (("SLR2", 1), ("SLR2", 1)),
-                         (("SLR2", 2), ("SLR2", 2)), (("SLR2", 2), ("SLR2", 1)),
-                         (("SLR2", 2), ("SLR1", 1))), f"未验证的 U250 拓扑 {topology}")
+    design_label(units)
     return dict(cus=units, mhz=mhz, requested_mhz=clk["requested_frequency"]), options
 
 
@@ -167,7 +181,7 @@ def check_interconnect(path, units):
         target = "interconnect_m00_axi_mem00" if bank == 1 else "interconnect_ddr4_mem01"
         require({f"vip_s0{bank}_axi/M_AXI", target+"/S00_AXI"} in ports, "DDR 的主机通路不符")
         # 两个 SLR2 CU 共用 SLR1 DDR 时，Vitis 在跨区之前先汇合，再接目标互连的 S01。
-        if banks == [1, 1]:
+        if banks == [1, 1] and unit["slr"] == "SLR2":
             bridge = "interconnect_slr2_m00_axi_mem00"
             require({bridge+"/M00_AXI", target+"/S01_AXI"} in ports, "缺少跨区桥")
             sink = f"{bridge}/S0{i}_AXI"

@@ -51,6 +51,7 @@ proc crossing_nets {} {
     set memory {}
     set s01 {}
     set s02 {}
+    set bridge {}
     foreach name [lsort [array names cross]] {
         set n [get_nets [list $name]]
         set driver [get_pins -quiet -leaf -of_objects $n -filter {DIRECTION == OUT}]
@@ -70,8 +71,12 @@ proc crossing_nets {} {
                 # check_link.py 同时从内存子系统的 BD 逐段检查这些连接。
                 if {[regexp {/interconnect_(m00_axi_mem00|ddr4_mem01)/inst/s01_} "$driver $load"]} {
                     lappend s01 $load
-                } elseif {[regexp {/interconnect_ddr4_mem01/inst/s02_} "$driver $load"]} {
+                } elseif {[regexp {/interconnect_(m00_axi_mem00|ddr4_mem01)/inst/s02_} "$driver $load"]} {
                     lappend s02 $load
+                }
+                # d11 的跨区寄存器在上游汇合互连内，不经过目标互连的 S01 引脚。
+                if {[regexp {/interconnect_slr2_m00_axi_mem00/} "$driver $load"]} {
+                    lappend bridge $load
                 }
             }
             if {$to in $visited} {continue}
@@ -80,7 +85,7 @@ proc crossing_nets {} {
         }
     }
     close $fd
-    return [list crossing $crossing memory_or_cu $memory s01 $s01 s02 $s02]
+    return [list crossing $crossing memory_or_cu $memory s01 $s01 s02 $s02 bridge $bridge]
 }
 
 # 同一 XCLBIN 可以有一个或两个同名核的实例。不要从控制地址大小推断 CU 顺序。
@@ -107,7 +112,7 @@ foreach cu $cus suffix $suffixes {
     puts $fd "clock=$clk"
     puts $fd "period_ns=[get_property PERIOD $clk]"
     foreach i {2 1} {
-        if {$i == 1 && $suffix eq ""} {continue}
+        if {$i == 1 && $suffix eq "" && ![llength [filter $leaf {SLR_INDEX == 1}]]} {continue}
         set pb [get_pblocks -quiet pblock_dynamic_SLR$i]
         if {[llength $pb]} {puts $fd "slr${i}_soft=[get_property IS_SOFT $pb]"}
     }

@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import median
 import sys
 
-from board_bench import digest, examine, group_bank, invoke, require, traffic, write_csv
+from board_bench import digest, examine, group_bank, invoke, placed_slr, require, traffic, write_csv
 from grid_spec import STRIDE, VECTORS, cases, check_work, kernel, line_bytes, total
 
 
@@ -26,6 +26,8 @@ def topology(info):
     slrs = tuple(u["slr"] for u in ports)
     if banks == "21" and slrs == ("SLR2", "SLR1"):
         return "local"
+    if banks in ("1", "11") and slrs == ("SLR1",)*len(ports):
+        return "d" + banks + "s1"
     require(banks in ("1", "2", "11", "22", "21") and slrs == ("SLR2",)*len(ports), "未知的上板拓扑")
     return "d" + banks
 
@@ -40,6 +42,7 @@ def validate_link(info):
             "需要通过完整链接复核、按目标频率运行的 8×4 镜像")
     for i, unit in enumerate(ports, 1):
         bank = unit["bank"]
+        placed_slr(unit)
         require(unit["name"] == f"SK_afu_{i}" and unit["control"] % 4096 == 0,
                 "CU 名称、顺序或控制地址不符")
         require(bank in (1, 2) and unit["base"] == (4+bank)<<36 and unit["size"] == 16<<30,

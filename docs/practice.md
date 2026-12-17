@@ -873,6 +873,8 @@ python3 sw/tests/compare_board.py build "$out/clocks.csv" "$out"/r*/* --clock-pa
 | [d22](../syn/u250/link_dual_22.cfg) | 2、2 | 2、2 | d2 | 两核共享本区的 DDR |
 | [d21](../syn/u250/link_dual_21.cfg) | 2、2 | 2、1 | d22 | 只把 CU2 分到另一条 DDR |
 | [local](../syn/u250/link_dual_local.cfg) | 2、1 | 2、1 | d21 | 只把 CU2 移到它使用的 DDR 所在区域 |
+| [d1s1](../syn/u250/link_slr1_ddr1.cfg) | 1 | 1 | d1 | 单核保留 DDR[1]，移到本区 |
+| [d11s1](../syn/u250/link_dual_11s1.cfg) | 1、1 | 1、1 | d11、d1s1 | 两核都移到本区，去掉跨区前的汇合互连 |
 
 以下 Bash 命令在新目录中重新构建。已有 §2.8 和 §2.12 产物时可复用同一份
 `.xo` 和这四次单核链接，按下列名字放置，重新运行 `check_link.py`。初次只比较
@@ -886,10 +888,11 @@ base="$PWD/build/u250-r8"
 export XO="$base/8x4/SK_afu.xo" FOREGROUND=1
 mkdir "$base/links"
 for mhz in 150 200; do
-    for tag in 8x4-d1 8x4-d2 dual-11 dual-22 dual-21 dual-local; do
+    for tag in 8x4-d1 8x4-d2 dual-11 dual-22 dual-21 dual-local 8x4-d1s1 dual-11s1; do
         case $tag in
             8x4-d1) cfg=link_slr2 ;;
             8x4-d2) cfg=link_slr2_ddr2 ;;
+            8x4-d1s1) cfg=link_slr1_ddr1 ;;
             dual-*) cfg=link_dual_${tag#dual-} ;;
         esac
         out="$base/links/$tag-$mhz"
@@ -901,13 +904,19 @@ done
 python3 syn/u250/report_grid.py "$base/physical" "$base"/links/*/
 ```
 
-在 `audit/placement1.txt`、`placement2.txt` 核对每个 CU 的时钟和放置。
+在 `audit/placement1.txt`、`placement2.txt` 核对每个 CU 的时钟和放置。单核看 `placement.txt`。
 从 `IP_LAYOUT` 中的核名查控制地址，不能把较低地址一律当作 CU1。举例来说，
 local 的 CU2 在 `0x1010000`，CU1 在 `0x1410000`。数据通路再从 `ulp.bd` 的
 `S04_AXI`、`S05_AXI` 追进内存子系统的 BD，确认中间有没有汇合。
 `physical/links.csv` 汇总 CU、用户分区、内存子系统和整卡资源，以及 SLL 和跨区信号。
 `physical/paths.csv` 按时序组列出最差的建立和保持路径。在 `kernel1_setup`、
 `kernel2_setup` 看核相关路径，`setup` 可能落在静态平台。
+
+遇到 `s01_loads=0` 时，先查两颗核在何处汇合。d11 经 SLR2 的汇合互连跨区，
+再接 DDR[1] 目标互连的 S01，跨区负载计在 `bridge_loads`。d11s1 直接接目标的
+S01 和 S02。两者的 S00 都留给主机。每项 `*_loads` 统计跨区的接收引脚，
+`crossing_pairs` 按信号网和目的 SLR 去重，`sll12` 则来自布局布线报告的物理连线用量。
+同一条网可能扇出到多个接收引脚。不能把三列相加。
 
 **板卡机。** 使用同版本的 `sw/runtime` 和 `sw/tests`。复制 `build/grid` 下的四个
 `.bin` 和 `report.json`，以及 `build/u250-r8/links/<镜像名>/` 下的 `skein.xclbin` 与
@@ -940,27 +949,29 @@ links=build/u250-r8/links
 64 B 对齐、同一次运行中两个 BO 整段互不重叠，以及写入 CU 后读回的基址。
 不能从 slot 推算 CU 编号。单独执行主机程序时需要显式给 `--banks`，
 [整组板测](../sw/tests/grid_bench.py)会从审计清单读取它。以下命令把整窗检查和计时分开。
-每个镜像轮流占据六种测量位置，奇偶轮对调频率次序和用例次序。
+在每档频率下，每种配置轮流占据八种测量位置，每个有序相邻组合出现一次。
+奇偶轮对调频率次序和用例次序。每个计时组保留 8 × 50 个样本。
 
 ```bash
 set -euo pipefail
+export LC_ALL=C
 links=build/u250-r8/links
 out=build/board-r8
 mkdir "$out"
-images=(8x4-d1 8x4-d2 dual-11 dual-22 dual-21 dual-local)
+images=(8x4-d1 8x4-d2 dual-11 dual-22 dual-21 dual-local 8x4-d1s1 dual-11s1)
 for tag in "${images[@]}"; do
     for mhz in 150 200; do
         image=$tag-$mhz
         taskset -c 6 python3 sw/tests/grid_bench.py "$links/$image" build/grid "$out/guard/$image" --guard
     done
 done
-for r in {0..5}; do
+for r in {0..7}; do
     freqs=(150 200)
     extra=()
     if (( r % 2 )); then freqs=(200 150); extra=(--reverse); fi
-    for j in 0 1 5 2 4 3; do
+    for j in 0 1 7 2 6 3 5 4; do
         for mhz in "${freqs[@]}"; do
-            image=${images[(r+j)%6]}-$mhz
+            image=${images[(r+j)%8]}-$mhz
             taskset -c 6 python3 sw/tests/grid_bench.py "$links/$image" build/grid "$out/r$r/$image" \
                 --warmup 5 --repeat 50 "${extra[@]}"
         done
@@ -979,6 +990,10 @@ BO 窗口、每个样本的分工与计数，以及包含预热的主机 DMA 字
   性能计数器。各列独立取中位数，逐样本才满足分项之和等于总时间。
 - `one`、`two` 是指定一颗核做完整任务。`serial` 和 `parallel` 共用相同的分工，
   前者等第一颗完成才启动另一颗。用它们区分分块改变本身与并发执行的影响。
+- `baseline` 标出同频、同程序、同工作量的单核对照。双通道并行都相对 d2，
+  d11 用 d1，d11s1 用 d1s1。单测 CU2 时按它连接的通道和所在区域选单核。
+  只复测部分镜像、缺少 d1s1 时，local 的 CU2 用 d1。比较不同分母下的扩展效率时，
+  一并查看绝对吞吐和 `run_Mops_s_per_region_kLUT`，后者包括用户分区内的互连。
 - `cut=0` 表示主机按字数自动划分。比较 65,536 字、每块 2048 字的向量加时，
   先看自动分的 16∶16，再看 `cut=15` 和 `cut=17`。它们分别把一整块移给 CU2 和 CU1。
   单独复测时用 `--size 65536 --block-words 2048 --cu1-blocks 17`，分别选择

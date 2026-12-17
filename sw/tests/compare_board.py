@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-from board_bench import add_suite, digest, platform, programs, read_samples, require, summarize, traffic, write_csv
+from board_bench import add_suite, digest, placed_slr, platform, programs, read_samples, require, summarize, traffic, write_csv
 
 
 CONFIGS = [(bank, shape) for bank in (1, 2) for shape in ("4x4", "4x8", "8x4")]
@@ -64,8 +64,8 @@ def compare(build, runs, suite="main", clock_pair=False):
         xo = info["xo_sha256"]
         require(images.setdefault(shape, xo) == xo, f"{path} 同一形状更换了 .xo")
         repeat, warmup = record["repeat"], record["warmup"]
-        settings.add((record["host_sha256"], repeat, warmup))
-        require(len(settings) == 1 and warmup >= 0, f"{path} 主机程序或采样条件不一致")
+        settings.add((record["host_sha256"], repeat, warmup, placed_slr(info)))
+        require(len(settings) == 1 and warmup >= 0, f"{path} 主机程序、CU 放置或采样条件不一致")
         if shape not in inputs:
             inputs[shape] = [case for _, case in programs(build, shape, suite)]
         require(inputs[shape] == record["cases"], f"{path} 与 RTL 对照程序不同")
