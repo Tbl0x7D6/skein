@@ -1,6 +1,11 @@
 # 在 v++ 完整链接保存的 routed DCP 上运行。调用方式见 check_link.py。
 # 用物理原语的位置判别信号源和负载，避免把同一个 net 的层次片段算成多条线。
 set_param general.maxThreads 4
+# 批处理重开 DCP 不继承 v++ 工程的 board_part_repo_paths。沿用本次 XSA 的板卡定义。
+set board [lindex $argv 1]
+if {$board ne "" && [file isfile [file join $board board_files board.xml]]} {
+    set_param board.repoPaths [linsert [get_param board.repoPaths] 0 $board]
+}
 open_checkpoint [lindex $argv 0]
 
 proc slr {pin} {

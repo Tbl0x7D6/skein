@@ -187,9 +187,10 @@ def audit(link, checkpoint, out):
     info["vpp_timing"] = timing(final)
     info["vpp_timing_sha256"] = digest(final)
     info["full_area"] = resources(reports / "impl_1_full_util_routed.rpt")
+    board = project.parent / ".local/hw_platform/board"
     with (out / "vivado.log").open("w") as log:
         subprocess.run(["vivado", "-mode", "batch", "-nolog", "-nojournal", "-source",
-                        Path(__file__).resolve().with_name("report_link.tcl"), "-tclargs", checkpoint],
+                        Path(__file__).resolve().with_name("report_link.tcl"), "-tclargs", checkpoint, board],
                        cwd=out, stdout=log, stderr=subprocess.STDOUT, check=True)
     info.update(physical(out))
     require(all(info[key] == value for key, value in info["vpp_timing"].items()),

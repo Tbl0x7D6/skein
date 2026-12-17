@@ -570,6 +570,13 @@ done
 | `crossings.tsv`、`crossing.rpt`、`memory_or_cu.rpt`、`s01.rpt` | 哪条信号跨区？它的物理驱动、负载和时序路径在哪里？各组有跨区负载时才会生成对应的时序报告。 |
 | `manifest.json` | 哪个 `.xo`、BD、DCP、部分位流和 `.xclbin` 对应本次结果？文件中保留 SHA-256、UUID、实际频率、bank、资源和时序。 |
 
+**单独打开检查点时的板卡定义**　v++ 在工程里设置了 `board_part_repo_paths`。
+另起 Vivado 进程只打开 DCP 时不会继承它，可能出现 `Board 49-67`，找不到
+`xilinx.com:au250:part0:1.4`。检查器会在打开 DCP 前将本次链接的
+`_x/link/vivado/vpl/.local/hw_platform/board` 加入当前进程的 `board.repoPaths`。
+只搬运工程的一部分时也保留这个隐藏目录。可把其中的 `board_files/board.xml` 和
+平台 `hw/hw.xsa` 内的 `board/board_files/board.xml` 按 SHA-256 比对。
+
 `crossings.tsv` 只计有放置原语作为驱动和负载的信号。先按 `PARENT` 合并层次分段，
 再按源和目的的 `SLR_INDEX` 取每张网、每个目的区的一对引脚。全局时钟、固定 shell
 边界、未放置的黑盒引脚和穿越多道边界的连接都会使该口径与 `slr.rpt` 的物理 SLL 数有差异。
