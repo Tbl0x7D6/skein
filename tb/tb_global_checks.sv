@@ -19,6 +19,9 @@ module tb_global_checks #(
     input logic ev_l1_rd_hit, ev_l1_rd_miss, ev_l1_wr_hit, ev_l1_wr_miss,
     input logic m_axi_arvalid_o, m_axi_arready_i, m_axi_rvalid_i, m_axi_rready_o,
     input logic m_axi_awvalid_o, m_axi_awready_i,
+    input logic m_axi_bvalid_i, m_axi_bready_o, l1_flush_busy,
+    input logic [63:0] gmem_base_i, m_axi_awaddr_o, m_axi_araddr_o,
+    input logic [31:0] bid,
     input logic [MISS_W-1:0] axi_rd_pending, mshr_used,
     input logic l2a_valid, l2a_ready, l2a_we,
     input logic [31:0] rd_sum, rd_peak, rd_active, miss_sum, miss_peak, miss_full
@@ -28,6 +31,34 @@ module tb_global_checks #(
     wire r  = m_axi_rvalid_i && m_axi_rready_o;
     wire aw = m_axi_awvalid_o && m_axi_awready_i;
     wire accept = c2l_valid && c2l_ready;
+    // --dump-lines 只记实际握手，覆盖正常运行和最后的脏行扫描。
+    // req 是合并器给 L1 的请求，AR/AW 是外部 AXI 地址减去 BO 基址。
+    integer fd = 0;
+    string path;
+    longint unsigned cycle;
+    initial begin
+        if ($value$plusargs("line_trace=%s", path)) begin
+            fd = $fopen(path, "w");
+            if (fd == 0) $fatal(1, "cannot open %s", path);
+            $fdisplay(fd, "cycle,bid,event,addr,flush");
+        end
+    end
+    final if (fd != 0) $fclose(fd);
+    always_ff @(posedge clk) begin
+        if (!aresetn || perf_clear_i) cycle <= 0;
+        else if (fd != 0) cycle <= cycle + 1;
+    end
+    always @(posedge clk) begin
+        if (fd != 0 && aresetn) begin
+            if (accept) $fdisplay(fd, "%0d,%0d,%s,%0d,0", cycle, bid,
+                                  c2l_we ? "ST" : "LD", {c2l_addr, 3'b0});
+            if (ar) $fdisplay(fd, "%0d,%0d,AR,%0d,0", cycle, bid, m_axi_araddr_o-gmem_base_i);
+            if (r)  $fdisplay(fd, "%0d,%0d,R,0,0", cycle, bid);
+            if (aw) $fdisplay(fd, "%0d,%0d,AW,%0d,%0d", cycle, bid, m_axi_awaddr_o-gmem_base_i, l1_flush_busy);
+            if (m_axi_bvalid_i && m_axi_bready_o)
+                $fdisplay(fd, "%0d,%0d,B,0,%0d", cycle, bid, l1_flush_busy);
+        end
+    end
     wire [WARP_W-1:0] src = c2l_req_meta[META_W-1 -: WARP_W];
     wire [WARP_W-1:0] dst = c2l_rsp_meta[META_W-1 -: WARP_W];
     logic [WARPS-1:0] pending;
@@ -127,6 +158,7 @@ endmodule
 bind SK_core tb_global_checks #(
     .WARPS(NUM_WARPS), .WARP_W(WARP_W), .META_W(META_W), .MISS_W(MISS_W)
 ) u_global_checks (
+    .bid(sreg_i[SK_pkg::SK_SREG_BID]),
     .rd_sum(u_perf.cnt_q['h60]), .rd_peak(u_perf.cnt_q['h61]), .rd_active(u_perf.cnt_q['h62]),
     .miss_sum(u_perf.cnt_q['h63]), .miss_peak(u_perf.cnt_q['h64]), .miss_full(u_perf.cnt_q['h65]),
     .*

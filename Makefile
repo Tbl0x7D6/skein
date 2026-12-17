@@ -220,6 +220,7 @@ grid-check: $(BUILD)/test_grid $(BUILD)/obj_8x4/tb_core
 	$(BUILD)/test_grid
 	CARGO=$(CARGO) python3 cases/bench/grid/run.py $(BUILD)
 	python3 tb/test_grid.py $(BUILD)
+	python3 tb/test_grid_lines.py $(BUILD)
 
 # 深度进入目标路径，防止把不同宏配置编译成同一份二进制。各深度共用同一套 R1 测试。
 $(BUILD)/obj_mshr%/tb_core: $(TB_DEPS) | $(BUILD)
