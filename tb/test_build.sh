@@ -5,8 +5,9 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 cp -R Makefile rtl tb syn cases "$tmp/"
-mkdir -p "$tmp/sw/runtime" "$tmp/bin"
+mkdir -p "$tmp/sw/runtime" "$tmp/sw/tests" "$tmp/bin"
 cp sw/runtime/skein_abi.h "$tmp/sw/runtime/"
+cp sw/tests/watch_xclbin.sh "$tmp/sw/tests/"
 cd "$tmp"
 export PATH="$tmp/bin:$PATH"
 unset MAKEFLAGS MFLAGS MAKEOVERRIDES BUILD XO VIVADO BUILD_RC LINK_RC IMPL_MSHRS IMPL_SHAPES IMPL_PERIOD
@@ -167,4 +168,34 @@ cmp build/u250/SK_afu.xo build/target/actual-input.xo
 grep -Fx "sha256=$(sha256sum build/target/actual-input.xo | cut -d' ' -f1)" build/target/link.log >/dev/null
 (cd build/target && sha256sum -c SK_afu.xo.sha256)
 if LINK_RC=3 syn/u250/build_xclbin.sh >>link.log; then echo '漏报链接失败'; exit 1; fi
+
+# P6 入口必须看每步的退出码。smoke 成功不能掩盖矩阵乘失败，同目录换镜像也需要重测。
+mkdir -p build/board
+touch build/board/{vecadd,sgemm64}.bin
+cat >bin/ssh <<'SH'
+#!/usr/bin/env bash
+case "${!#}" in
+    'ls -d '*) echo /compile/build/test/SK_afu.xo ;;
+    'if pgrep '*) echo 'SIZE 4' ;;
+    'cat '*) printf '%s' "$IMAGE" ;;
+    *'tar xzf'*) cat >/dev/null ;;
+    *'xrt-smi'*) echo 'platform' ;;
+    *' | tail'*) echo '远端管道吞掉了退出码'; exit 0 ;;
+    *'--workload sgemm64'*) echo attempt >>attempts; exit "$MATRIX_RC" ;;
+    *'skein_run'*) echo PASS ;;
+    *) exit 2 ;;
+esac
+SH
+printf '#!/bin/sh\nexit 0\n' >bin/sleep
+chmod +x bin/ssh bin/sleep
+export BUILD_HOST=compile BOARD_HOST=board BUILD_REPO=/compile BOARD_REPO=/board IMAGE=0001
+watch=(bash sw/tests/watch_xclbin.sh 1 600)
+if MATRIX_RC=1 "${watch[@]}" >watch.log; then echo '漏报板测失败'; exit 1; fi
+test ! -e build/p6_watch/test.done
+MATRIX_RC=0 "${watch[@]}" >>watch.log
+test -s build/p6_watch/test.done
+MATRIX_RC=1 "${watch[@]}" >>watch.log
+if IMAGE=0002 MATRIX_RC=1 "${watch[@]}" >>watch.log; then echo '复用了旧镜像的 PASS'; exit 1; fi
+test ! -e build/p6_watch/test.done
+test "$(wc -l <attempts)" = 3
 echo 'build-check PASS'

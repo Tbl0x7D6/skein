@@ -6,7 +6,7 @@
 #   BUILD_REPO=/path/to/skein BOARD_REPO=/path/to/skein \
 #   ./watch_xclbin.sh [最多等多少小时] [轮询间隔秒]
 #
-# 每个 .xclbin 只测一次（跑过就写 <tag>.done）。判断"链接完成"的条件：
+# 测试全部通过才写 <tag>.done，记录镜像和程序的 SHA-256。判断"链接完成"的条件：
 #   1) 编译机上没有对应的 `v++ -l` 进程（避免拿到还在写的文件）；
 #   2) <dir>/skein.xclbin 存在，且大小连续两轮不变。
 #
@@ -40,6 +40,7 @@ mkdir -p "$out"
 
 declare -A last_size=()
 declare -A done=()
+result=0
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 
@@ -48,6 +49,7 @@ while [ "$remaining" -gt 0 ]; do
     tags=()
     scan_tags
     all_done=true
+    if [ "${#tags[@]}" -eq 0 ]; then all_done=false; fi
     for tag in "${tags[@]}"; do
         [ -n "${done[$tag]:-}" ] && continue
         all_done=false
@@ -67,6 +69,7 @@ while [ "$remaining" -gt 0 ]; do
         esac
 
         size=${state#SIZE }
+        if [[ ! $size =~ ^[1-9][0-9]*$ ]]; then log "$tag: 还没有可用的镜像"; continue; fi
         if [ "${last_size[$tag]:-x}" != "$size" ]; then
             last_size[$tag]=$size
             log "$tag: xclbin 出现（$size 字节），等一轮确认写完"
@@ -74,17 +77,22 @@ while [ "$remaining" -gt 0 ]; do
         fi
 
         # 链接进程已退出 + 大小稳定 → 拉下来，送到板卡机测
-        log "$tag: 开始上板（xclbin $size 字节）"
-        marker=$out/$tag.done
-        if [ -f "$marker" ]; then
-            done[$tag]=1
-            continue
-        fi
-
-        if ! ssh -o BatchMode=yes "$build_host" "cat '$dir/skein.xclbin'" > "$out/$tag.xclbin" 2>/dev/null; then
+        if ! ssh -o BatchMode=yes "$build_host" "cat '$dir/skein.xclbin'" > "$out/$tag.xclbin" 2>/dev/null ||
+                [[ $(stat -c %s "$out/$tag.xclbin") != "$size" ]]; then
             log "$tag: 取 xclbin 失败"
             continue
         fi
+        marker=$out/$tag.done
+        if ! hashes=$(sha256sum "$out/$tag.xclbin" "$repo/build/board/"{vecadd,sgemm64}.bin); then
+            log "$tag: 缺少板测输入"
+            continue
+        fi
+        if [[ -f "$marker" && $(cat "$marker") == "$hashes" ]]; then
+            done[$tag]=1
+            continue
+        fi
+        log "$tag: 开始上板（xclbin $size 字节）"
+        rm -f "$marker"
         if ! tar czf - -C "$out" "$tag.xclbin" -C "$repo/build/board" \
                 vecadd.bin sgemm64.bin 2>/dev/null |
                 ssh -o BatchMode=yes "$board_host" "mkdir -p '$board_repo/p6' && tar xzf - -C '$board_repo/p6'" 2>/dev/null; then
@@ -92,33 +100,35 @@ while [ "$remaining" -gt 0 ]; do
             continue
         fi
 
+        passed=true
         {
             echo "==== $tag 上板测试 $(date '+%F %T') ===="
             echo "---- xclbin: $out/$tag.xclbin ($size 字节)"
-            echo "---- 0/4 设备信息"
-            ssh -o BatchMode=yes "$board_host" 'sudo xrt-smi examine -r platform 2>&1 | head -20'
-            for step in "1/4 smoke:--smoke" \
-                        "2/4 vecadd:--image $board_repo/p6/vecadd.bin --workload vecadd" \
-                        "3/4 sgemm64:--image $board_repo/p6/sgemm64.bin --workload sgemm64"; do
+            echo "---- 设备信息"
+            ssh -o BatchMode=yes "$board_host" 'sudo -n xrt-smi examine -r platform' || passed=false
+            for step in "1/3 smoke:--smoke" \
+                        "2/3 vecadd:--image '$board_repo/p6/vecadd.bin' --workload vecadd" \
+                        "3/3 sgemm64:--image '$board_repo/p6/sgemm64.bin' --workload sgemm64"; do
+                if [[ $passed != true ]]; then break; fi
                 name=${step%%:*}; extra=${step#*:}
                 echo "---- $name"
-                # shellcheck disable=SC2086
-                ssh -o BatchMode=yes "$board_host" "cd '$board_repo' && sudo sw/runtime/skein_run \
-                    --xclbin '$board_repo/p6/$tag.xclbin' $extra 2>&1 | tail -30"
+                ssh -o BatchMode=yes "$board_host" "cd '$board_repo' && sudo -n sw/runtime/skein_run \
+                    --xclbin '$board_repo/p6/$tag.xclbin' $extra" || passed=false
             done
         } > "$out/$tag.log" 2>&1
 
-        if grep -q 'PASS' "$out/$tag.log" 2>/dev/null; then
+        if [[ $passed == true ]] && printf '%s\n' "$hashes" > "$marker"; then
             log "$tag: 日志见 $out/$tag.log（PASS）"
         else
+            result=1
             log "$tag: 日志见 $out/$tag.log（有 FAIL/报错，脚本继续盯别的 xclbin）"
         fi
-        touch "$marker"
         done[$tag]=1
     done
 
-    [ "$all_done" = true ] && { log "所有 xclbin 都测过了，退出"; exit 0; }
+    [ "$all_done" = true ] && { log "所有 xclbin 都测过了，退出"; exit "$result"; }
     sleep "$interval"
     remaining=$((remaining - interval))
 done
 log "等待超时（${hours} 小时），退出"
+exit 1
