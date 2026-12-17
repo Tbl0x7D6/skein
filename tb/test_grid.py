@@ -7,6 +7,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sw/tests"))
 from grid_bench import check_sample, validate_link
+from compare_grid import normalize, summarize
 from grid_spec import cases, partition
 
 
@@ -23,7 +24,7 @@ def test(build):
     model = json.loads((root / "report.json").read_text())
     unit = dict(bank=2, base=0x6000000000, size=16 << 30)
     timing = dict(wns=0.05, whs=0.01, wpws=0)
-    info = dict(uuid="unit-test", shape="8x4", mhz=200, requested_mhz=200,
+    info = dict(uuid="unit-test", xclbin_sha256="unit-test", shape="8x4", mhz=200, requested_mhz=200,
                 vpp_timing=timing, **timing, cus=[unit, unit])
     validate_link(info)
     reject(lambda: validate_link(dict(info, mhz=150)))
@@ -90,6 +91,29 @@ def test(build):
     info["cus"][1] = dict(bank=1, base=0x5000000000, size=16 << 30)
     validate_link(info)
     check(split)
+    # 两个核的计数共用一次启动区间。DDR[1] 只接第二个核（满块 + 13 个字）。
+    info["area"] = dict(cu=dict(lut=40000), region=dict(lut=80000))
+    stats, cores = summarize(info, job, [split])
+    if (stats["d2_rd_bytes"], stats["d1_wr_bytes"], stats["e2e_ns"]) != (3*16384, 16384+64, 1000080):
+        raise ValueError("通道流量或端到端时间重复累计")
+    if stats["overlap_min_ns"] != 0 or cores[1]["words"] != 4109:
+        raise ValueError("分块或执行重叠计算错误")
+    split[0]["run_ns"] = split[1]["run_ns"] = 5*max(r["cycles"] for r in split)
+    stats, _ = summarize(info, job, [split])
+    if stats["overlap_min_ns"] != 5*min(r["cycles"] for r in split):
+        raise ValueError("重叠下界没有用两个核的周期之和减去公共时间")
+    # 给低频和同频单核放不同的用时，验证不会跨频率或跨 bank 配对。
+    def row(design, freq, elapsed):
+        return dict(stats, design=design, mhz=freq, mode="one", cus=1, run_ns=elapsed, e2e_ns=elapsed)
+
+    comparison = [row("d2", 150, 900), row("d1", 200, 600), row("d2", 200, 400),
+                  dict(stats, run_ns=250, e2e_ns=320)]
+    normalize(comparison)
+    pair = comparison[-1]
+    if (pair["run_speedup"], pair["run_efficiency"], pair["e2e_speedup"]) != (1.6, 0.8, 1.25):
+        raise ValueError("加速比、扩展效率或单核基准错误")
+    reject(lambda: normalize(comparison + [pair]))
+    reject(lambda: normalize([comparison[2], dict(pair, words=1)]))
     print("grid 样本检查通过，覆盖并发、串行、空闲、同通道、双通道和异常输入")
 
 
