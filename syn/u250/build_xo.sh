@@ -36,6 +36,14 @@ fi
 for file in "$src"/rtl/{*.vh,*.sv,*/*.sv}; do
     unzip -p "$stage/SK_afu.xo" "*/${file##*/}" | cmp "$file" -
 done
+# 解包检查平台真正看到的约束，防止 RTL 和 IP 声明不一致。
+reads=$(awk '$1 != "`define" {next} $2 == "SK_L1" {cache = $3} $2 == "SK_L1_MSHRS" {depth = $3}
+             END {print cache ? depth : 1}' "$src/rtl/SK_config.vh")
+unzip -p "$stage/SK_afu.xo" '*/component.xml' >"$stage/component.xml"
+for entry in "NUM_READ_OUTSTANDING=$reads" NUM_WRITE_OUTSTANDING=1 MAX_BURST_LENGTH=1; do
+    grep -F "BUSIFPARAM_VALUE.M_AXI_GMEM.${entry%=*}\">${entry#*=}</" "$stage/component.xml" >/dev/null ||
+        { echo "m_axi_gmem 配置不符，应为 $entry" >&2; exit 1; }
+done
 mv -f "$stage/SK_afu.xo" "$out/SK_afu.xo"
 (cd "$out" && sha256sum SK_afu.xo > SK_afu.xo.sha256)
 echo "已校验并打包到 $out/SK_afu.xo"

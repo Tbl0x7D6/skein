@@ -56,6 +56,8 @@ cat > bin/vivado <<'PY'
 from pathlib import Path
 import sys
 import zipfile
+import os
+import re
 
 if any(p.endswith("/impl_afu.tcl") for p in sys.argv):
     shape, period, *sources = sys.argv[sys.argv.index("-tclargs") + 1:]
@@ -72,6 +74,14 @@ rtl = Path(sys.argv[-2]) / "rtl"
 if (rtl / "rtl").exists():
     sys.exit("重复打包嵌套了 rtl/rtl")
 with zipfile.ZipFile(Path(sys.argv[-1]) / "SK_afu.xo", "x") as xo:
+    config = (rtl / "SK_config.vh").read_text()
+    def define(name):
+        return int(re.search(r"^`define\s+" + name + r"\s+(\d+)", config, re.M)[1])
+    depth = define("SK_L1_MSHRS") if define("SK_L1") else 1
+    params = dict(MAX_BURST_LENGTH=1, NUM_READ_OUTSTANDING=os.getenv("BAD_DEPTH", depth),
+                  NUM_WRITE_OUTSTANDING=1)
+    xo.writestr("ip/component.xml", "".join(
+        f'<value id="BUSIFPARAM_VALUE.M_AXI_GMEM.{key}">{value}</value>' for key, value in params.items()))
     for path in rtl.rglob("*.vh"):
         xo.write(path, "src/" + path.name)
     for path in rtl.rglob("*.sv"):
@@ -104,6 +114,7 @@ for flag in SK_L1 SK_COALESCE; do
     grep -Eq "^.define +$flag +0" lean.vh
 done
 unzip -p build/u250/SK_afu.xo '*/SK_config.vh' | cmp rtl/SK_config.vh -
+if BAD_DEPTH=99 syn/u250/build_xo.sh; then echo '漏报在途深度不符'; exit 1; fi
 if VIVADO=false syn/u250/build_xo.sh; then echo '漏报打包失败'; exit 1; fi
 (cd build/u250 && sha256sum -c SK_afu.xo.sha256)
 

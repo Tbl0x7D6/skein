@@ -35,12 +35,20 @@ foreach bif [ipx::get_bus_interfaces -of $core] {
     puts "  [get_property NAME $bif] : [get_property BUS_TYPE_VLNV $bif]"
 }
 
-# 200 MHz、单 outstanding、一次一行（64 B = 1 个 512-bit beat）：把这些告诉 IP，
-# 平台侧的 interconnect 才知道怎么连（和 design.md §9/§11 一致）
+# 从实际打包的源码读取深度。lean 的 SK_L1 被关掉，旁路一次只接一笔。
+set fd [open $repo/rtl/SK_config.vh r]
+set config [read $fd]
+close $fd
+if {![regexp -line {^`define[ \t]+SK_L1[ \t]+([01])\M} $config -> enable] ||
+    ![regexp -line {^`define[ \t]+SK_L1_MSHRS[ \t]+([124])\M} $config -> depth]} {
+    error "Expected SK_L1 and SK_L1_MSHRS in SK_config.vh"
+}
+set reads [expr {$enable ? $depth : 1}]
+puts "m_axi_gmem NUM_READ_OUTSTANDING=$reads NUM_WRITE_OUTSTANDING=1"
 set freq_param [ipx::add_bus_parameter FREQ_HZ [ipx::get_bus_interfaces m_axi_gmem -of $core]]
 set_property value 200000000 $freq_param
 set_property value_source constant $freq_param
-foreach {param value} {MAX_BURST_LENGTH 1 NUM_READ_OUTSTANDING 1 NUM_WRITE_OUTSTANDING 1} {
+foreach {param value} [list MAX_BURST_LENGTH 1 NUM_READ_OUTSTANDING $reads NUM_WRITE_OUTSTANDING 1] {
     set p [ipx::add_bus_parameter $param [ipx::get_bus_interfaces m_axi_gmem -of $core]]
     set_property value $value $p
     set_property value_source constant $p
