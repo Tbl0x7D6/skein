@@ -206,7 +206,7 @@ bench-shapes: bench-shapes-prepare bench $(EXTRA_BENCH)
 	python3 cases/bench/compare.py $(BUILD)
 
 board-check: bench-shapes
-	python3 tb/test_board.py $(BUILD)
+	CARGO=$(CARGO) python3 tb/test_board.py $(BUILD)
 
 # 深度进入目标路径，防止把不同宏配置编译成同一份二进制。各深度共用同一套 R1 测试。
 $(BUILD)/obj_mshr%/tb_core: $(TB_DEPS) | $(BUILD)

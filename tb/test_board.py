@@ -3,9 +3,22 @@
 import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sw/tests"))
 from board_bench import check, programs, summarize, traffic
+from replay_board import delays, simulate
+
+
+def check_delays(build):
+    # 只用普通向量加反推参数。读写两端取不同值，避免接反后测试仍然通过。
+    image, case = next((p, c) for p, c in programs(build, "4x4") if c["program"] == "vecadd_stream")
+    with TemporaryDirectory() as tmp:
+        simulate(build / "obj_core/tb_core", Path(tmp), {case["program"]: image}, 43, 30)
+        perf = json.loads((Path(tmp) / "vecadd_stream/state.json").read_text())["perf"]
+    perf["read_cycles"] = perf["axi_rd_sum"] / perf["axi_rd_txn"]
+    if delays(build, perf) != (43, 30):
+        raise ValueError("读、写延迟重放与标定不符")
 
 
 def check_samples(build):
@@ -60,3 +73,4 @@ def check_samples(build):
 
 if __name__ == "__main__":
     check_samples(Path(sys.argv[1]))
+    check_delays(Path(sys.argv[1]))
