@@ -61,7 +61,7 @@ help:
 	@echo "make bench-4x8       4×8 以 16、32 线程平分相同工作量，报告在 $(BUILD)/bench-4x8/"
 	@echo "make bench-8x4       8×4 以 16、32 线程平分相同工作量，报告在 $(BUILD)/bench-8x4/"
 	@echo "make bench-shapes    三种形状的等线程和满载对照，报告在 $(BUILD)/bench-shapes/"
-	@echo "make bench-layout    只改矩阵乘搬运的地址分工，报告在 $(BUILD)/bench-layout/"
+	@echo "make bench-layout    对照矩阵乘的读写分工和共享读调度，报告在 $(BUILD)/bench-layout/"
 	@echo "make board-check     运行 bench-shapes 和 bench-layout 并测试板测检查器，无需 XRT 和板卡"
 	@echo "make fetch           运行 bench，再逐拍检查 1–4 个 warp 的发射序列，记录在 $(BUILD)/fetch/"
 	@echo "make build-check     检查构建依赖、失败退出码和打包脚本，无需 Vivado"

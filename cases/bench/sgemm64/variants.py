@@ -1,4 +1,4 @@
-"""把四次改动展开成普通 Skein 汇编。16 或 32 个线程平分 256 个 4×4 小块。"""
+"""生成 Skein 分块矩阵乘，以及缓存行分工和共享读调度的独立对照。"""
 
 from functools import lru_cache
 from pathlib import Path
@@ -59,7 +59,21 @@ def dot_step(k, columns, rowmajor, column_bytes):
                 yield f"FMA r{1+i*4+j}, r{17+i}, r21"
 
 
-def tiles(threads, unroll, columns=False, rowmajor=False, *, layout_lanes=None, separate_c=False):
+def scheduled_dot(k, column_bytes):
+    """提前一行取 A。用 r21 和 r30 交替保存当前行、下一行的广播值。"""
+    yield f"; k + {k}，等待第一次读 A 的结果时先读四个 B"
+    yield f"LDS r21, [r22+{k*4}]"
+    for j in range(4):
+        yield f"LDS r{17+j}, [r23+{k*256 + j*column_bytes}]"
+    a = (21, 30, 21, 30)
+    for i, reg in enumerate(a):
+        if i+1 < len(a):
+            yield f"LDS r{a[i+1]}, [r22+{(i+1)*256 + k*4}]"
+        for j in range(4):
+            yield f"FMA r{1+i*4+j}, r{17+j}, r{reg}"
+
+
+def tiles(threads, unroll, columns=False, rowmajor=False, *, layout_lanes=None, layout=None):
     """r25 为当前块的 A 或 B 偏移，r26 为剩余块数，r28 为 C 首地址。"""
     yield "SREAD r27, S_TID"
     if threads == 32:
@@ -76,6 +90,7 @@ def tiles(threads, unroll, columns=False, rowmajor=False, *, layout_lanes=None, 
         else:
             # 低四位分成列组 g 和 lane。L 是 warp 宽度，每组仍算 4L 个列位置。
             # 共用行时列号 = g*L + lane + 16*j，独占行时 = g*4L + lane + L*j。
+            separate_c = layout in ("layout_out", "layout_both", "layout_sched")
             yield f"ANDI r23, r27, {layout_lanes-1}"
             yield f"ANDI r27, r27, {16-layout_lanes}"
             yield "SHLI r23, r23, 2"
@@ -109,7 +124,10 @@ def tiles(threads, unroll, columns=False, rowmajor=False, *, layout_lanes=None, 
     yield f"LI r24, {64 // unroll}"
     yield "k_loop:"
     for k in range(unroll):
-        yield from dot_step(k, columns, rowmajor, column_bytes)
+        if layout == "layout_sched":
+            yield from scheduled_dot(k, column_bytes)
+        else:
+            yield from dot_step(k, columns, rowmajor, column_bytes)
     yield f"ADDI r22, r22, {unroll * (4 if rowmajor else 256)}"
     yield f"ADDI r23, r23, {unroll * 256}"
     yield "ADDI r24, r24, -1"
@@ -186,10 +204,9 @@ def programs(threads=16, *, layout_lanes=None):
     if layout_lanes is not None:
         if layout_lanes not in (4, 8):
             raise ValueError("独占行实验只支持 4 或 8 lane")
-        for name in LAYOUTS:
-            copy = copy_lines(threads, layout_lanes, name in ("layout_in", "layout_both"))
-            body = tiles(threads, 4, columns=True, rowmajor=True, layout_lanes=layout_lanes,
-                         separate_c=name in ("layout_out", "layout_both"))
+        for name in (*LAYOUTS, "layout_sched"):
+            copy = copy_lines(threads, layout_lanes, name in ("layout_in", "layout_both", "layout_sched"))
+            body = tiles(threads, 4, columns=True, rowmajor=True, layout_lanes=layout_lanes, layout=name)
             yield name, render(threads, name, "", (*copy, *body))
         return
     original = (HERE / "sgemm64.s").read_text()

@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import median
 import subprocess
 
-from board_bench import digest, programs, require, write_csv
+from board_bench import add_suite, digest, programs, require, write_csv
 from compare_board import CONFIGS
 
 
@@ -43,11 +43,11 @@ def memory_inputs(folder):
     return {p.name: digest(p) for p in folder.glob("*.gmem.*.bin")}
 
 
-def replay(build, source, out, layout=False):
+def replay(build, source, out, suite="main"):
     with source.open() as f:
         rows = list(csv.DictReader(f))
     board = {(int(r["bank"]), r["shape"], int(r["threads"]), r["program"]): r for r in rows}
-    cases = {s: list(programs(build, s, layout)) for s in ("4x4", "4x8", "8x4")}
+    cases = {s: list(programs(build, s, suite)) for s in ("4x4", "4x8", "8x4")}
     expected = {(b, s, c["threads"], c["program"]) for b, s in CONFIGS for _, c in cases[s]}
     require(len(rows) == len(board) and set(board) == expected and len({r["mhz"] for r in rows}) == 1,
             "需要同频的六组板测，每个程序和线程数恰好一份")
@@ -92,6 +92,6 @@ if __name__ == "__main__":
     parser.add_argument("build", type=Path, help="make board-check 的 BUILD 目录")
     parser.add_argument("source", type=Path, help="compare_board.py 的板测 CSV")
     parser.add_argument("out", type=Path, help="新建的重放目录")
-    parser.add_argument("--layout", action="store_true", help="重放单独的矩阵读写分工实验")
+    add_suite(parser)
     args = parser.parse_args()
-    replay(args.build, args.source, args.out, args.layout)
+    replay(args.build, args.source, args.out, args.suite)

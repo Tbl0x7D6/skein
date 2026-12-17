@@ -1,6 +1,7 @@
-"""矩阵乘的 2×2 对照。分别改变 A/B 读入和 C 写出的缓存行分工。"""
+"""矩阵乘的 2×2 缓存行对照。固定最末一种分工，再单独改变 LDS 调度。"""
 
 import argparse
+from collections import Counter
 import csv
 from hashlib import sha256
 from pathlib import Path
@@ -34,6 +35,21 @@ def check_images(images):
         raise ValueError("没有同时覆盖输入和输出的地址变化")
 
 
+def check_schedule(before, after):
+    # 将交替保存 A 的 r30 还原为 r21 后，每条指令的内容和出现次数必须一致。
+    def instructions(image):
+        for (word,) in struct.iter_unpack("<I", image):
+            op = word & 63
+            if op == 0x20 and ((word >> 6) & 31) == 30:  # LDS 的 rd
+                word ^= (30 ^ 21) << 6
+            if op == 0 and ((word >> 25) & 15) == 12 and ((word >> 16) & 31) == 30:  # FMA 的 rb
+                word ^= (30 ^ 21) << 16
+            yield word
+
+    if before == after or Counter(instructions(before)) != Counter(instructions(after)):
+        raise ValueError("调度对照应只改变指令顺序及保存 A 的临时寄存器")
+
+
 def run(build):
     root = build / "bench-layout"
     root.mkdir(parents=True, exist_ok=True)
@@ -56,10 +72,10 @@ def run(build):
             fixed = ("retired", "active_lanes", "fma_lanes", "barriers", "lds_txn", "sts_txn",
                      "lds_replay", "sts_replay", "axi_rd_txn", "axi_wr_txn")
             if any(len({r[k] for r in tests}) != 1 for k in fixed):
-                raise ValueError(f"{folder} 四组工作量或共享分轮不同")
+                raise ValueError(f"{folder} 工作量或共享分轮不同")
             for row in tests:
                 name = row["program"]
-                if name == "layout_both" and row["l1_set_block"]:
+                if name in ("layout_both", "layout_sched") and row["l1_set_block"]:
                     raise ValueError(f"{folder} 独占行的固定延迟对照出现同索引阻塞")
                 code = (folder / name / f"{name}.bin").read_bytes()
                 if images.setdefault(name, code) != code:
@@ -67,11 +83,12 @@ def run(build):
                 if not randomize:
                     rows.append(dict(shape=shape, threads=threads, image_sha256=sha256(code).hexdigest(), **row))
         check_images([images[n] for n in variants.LAYOUTS])
+        check_schedule(images["layout_both"], images["layout_sched"])
     with result.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=rows[0].keys(), lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
-    print(f"{result} 共 {len(rows)} 组，四种分工仅改变移位量和访存偏移")
+    print(f"{result} 共 {len(rows)} 组，四种分工仅改地址，独占行另验一份提前读 A 的程序")
 
 
 if __name__ == "__main__":

@@ -21,11 +21,11 @@ def check_delays(build):
         raise ValueError("读、写延迟重放与标定不符")
 
 
-def check_samples(build, layout):
+def check_samples(build, suite, program_count):
     count = 0
     for shape in ("4x4", "4x8", "8x4"):
         lanes, warps = map(int, shape.split("x"))
-        for image, case in programs(build, shape, layout):
+        for image, case in programs(build, shape, suite):
             # 轮换 DDR，检查基地址高位，所有时间都只用于检查器的单元测试。
             bank = 1 + count % 2
             info = dict(uuid="test", shape=shape, bank=bank, base=(4+bank) << 36, size=16 << 30,
@@ -66,13 +66,12 @@ def check_samples(build, layout):
         except ValueError:
             continue
         raise ValueError(f"板测检查器接受了错误的 {field}")
-    n = 6 if layout else 8
-    if count != 5*n*3:
-        raise ValueError(f"应有 5 组 × {n} 个程序 × 3 种延迟，实际 {count}")
+    if count != 5*program_count*3:
+        raise ValueError(f"应有 5 组 × {program_count} 个程序 × 3 种延迟，实际 {count}")
     print(f"板测检查器通过 {count} 组 RTL 计数和 {len(errors)} 个反例，无需板卡")
 
 
 if __name__ == "__main__":
-    for layout in (False, True):
-        check_samples(Path(sys.argv[1]), layout)
+    for suite, n in (("main", 8), ("layout", 6), ("schedule", 3)):
+        check_samples(Path(sys.argv[1]), suite, n)
     check_delays(Path(sys.argv[1]))
