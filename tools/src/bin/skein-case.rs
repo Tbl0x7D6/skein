@@ -55,9 +55,27 @@ struct Args {
     #[arg(long)]
     stats: bool,
 
-    /// AXI 从机的固定延迟（拍），两个方向同值；M5 对比表用 20
-    #[arg(long, value_name = "N")]
-    axi_latency: Option<u32>,
+    /// AXI 从机额外等待的拍数（0–255）。单值用于读写两端，也可分别给读和写，如 43,30
+    #[arg(long, value_name = "R[,B]", value_parser = parse_axi_latency)]
+    axi_latency: Option<(u8, u8)>,
+}
+
+fn parse_axi_latency(value: &str) -> Result<(u8, u8), &'static str> {
+    let (read, write) = value.split_once(',').unwrap_or((value, value));
+    let parse = |s: &str| {
+        s.parse::<u8>()
+            .map_err(|_| "请给 0–255 的拍数，用 N 或 R,B")
+    };
+    Ok((parse(read)?, parse(write)?))
+}
+
+#[test]
+fn axi_latencies() {
+    assert_eq!(parse_axi_latency("20"), Ok((20, 20)));
+    assert_eq!(parse_axi_latency("0,255"), Ok((0, 255)));
+    for invalid in ["256", "-1,0", "0,256", "1,2,3", "1,", ",2"] {
+        assert!(parse_axi_latency(invalid).is_err());
+    }
 }
 
 /// `tb_core --dump-state` 写出来的状态快照。
@@ -479,12 +497,12 @@ fn run(case: &Case, args: &Args, shape: Option<&RtlShape>) -> Result<Outcome, Ve
     if let Some(wave) = &args.wave {
         command.arg("--dump-wave").arg(wave);
     }
-    if let Some(latency) = args.axi_latency {
+    if let Some((read, write)) = args.axi_latency {
         command
             .arg("--axi-rd-latency")
-            .arg(latency.to_string())
+            .arg(read.to_string())
             .arg("--axi-wr-latency")
-            .arg(latency.to_string());
+            .arg(write.to_string());
     }
     let output = command
         .output()

@@ -641,3 +641,36 @@ python3 sw/tests/compare_board.py build build/board-r7/board.csv build/board-r7/
 
 三段上传各调用一次 `sync`，下载只传 C。C 每轮都填 `0xcafecafe` 并上传，故漏写时
 无法沿用上一轮的正确值。BO 仍为 1 MiB。上表是有效载荷，不含 PCIe 包头。
+
+### 2.9 用一项板测估计仿真等待
+
+同一 bank、同一时钟下，用 4×4 的普通向量加估计两个参数，再看它们能否预测其余程序。
+先运行 `make -j3 board-check` 生成原始用例、输入和零延迟对照。使用 §2.8 的同频汇总表，
+在本地执行以下命令。输出目录需为新目录。
+
+```bash
+python3 sw/tests/replay_board.py build build/board-r7/board.csv build/replay-r7
+```
+
+[重放脚本](../sw/tests/replay_board.py)只从每个 bank 的一项标定程序估计延迟。
+
+- **读**　这个程序在 16 线程下读 192 行，最多只有一笔读在途。`axi_rd_sum` 除以
+  `axi_rd_txn` 得到从 AR 握手到 R 握手平均等几拍。[仿真从机](../tb/tb_axi_mem.sv)
+  最早在下一拍返回数据，所以用 `round(read_cycles − 1)` 估计读的额外等待 R。
+- **写**　64 条脏行都留到结束时串行写回。零等待时的 `flush_cycles` 已包含扫描、
+  地址和数据握手及状态切换。将板上冲刷拍数减去它，再除以 64、取整，估计写的额外
+  等待 B。这个数还包含写通路的背压，不能当作 DDR 器件本身的写延迟。
+
+随后对每种形状重跑黄金模型与 RTL，核对程序和输入。`report.csv` 记录
+`100 × (仿真周期 / 板上周期 − 1)`。脚本汇总误差时剔除两条标定记录。
+先比较读写行数，再看周期。若等待的抖动改变了两个 warp 访问同一缓存索引的次序，
+固定延迟模型可能连事务数都预测不准。
+
+也可手工复现实验。例如用 R=43、B=30，观察 `perf.cycles` 和 `flush_cycles`。
+`--axi-latency 20` 仍使两个方向各等 20 拍。每个延迟必须落在 8 位端口的 0–255 范围内。
+
+```bash
+cargo run --quiet --manifest-path tools/Cargo.toml --bin skein-case -- \
+    --rtl-tb build/obj_core/tb_core --work-dir build/replay-one --require-all --stats \
+    --axi-latency 43,30 cases/bench/vecadd_stream/vecadd_stream.toml
+```
