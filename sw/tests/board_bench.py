@@ -29,8 +29,12 @@ def programs(build, shape):
     lanes, warps = map(int, shape.split("x"))
     sizes = [16] if lanes*warps == 16 else [16, 32]
     with (build / "bench-shapes/report.csv").open() as stream:
-        rows = {(int(r["threads"]), r["program"]): r for r in csv.DictReader(stream)
-                if r["shape"] == shape and r["delay"] == "20"}
+        rows = {}
+        for row in csv.DictReader(stream):
+            if row["shape"] == shape and row["delay"] == "20":
+                key = int(row["threads"]), row["program"]
+                require(key not in rows, f"{shape} 重复的 RTL 对照 {key}")
+                rows[key] = row
     for threads in sizes:
         path = build / ("bench" if shape == "4x4" else f"bench-{shape}/{threads}")
         for name in PROGRAMS:
@@ -99,30 +103,47 @@ def check(row, info, case, sample):
     return r
 
 
-def summarize(path, info, case, repeat):
+def read_samples(path, info, case, repeat):
     with path.open() as src:
         rows = [check(row, info, case, i) for i, row in enumerate(csv.DictReader(src))]
-    require(len(rows) == repeat, f"{path} 样本数不符")
+    require(len(rows) == repeat > 0, f"{path} 样本数不符")
+    return rows
 
+
+def summarize(rows, info, case):
     def mid(key):
         return median(r[key] for r in rows)
 
     result = {k: info[k] for k in ("shape", "bank", "mhz", "xclbin_sha256")}
     result.update({k: case[k] for k in ("program", "threads", "image_sha256")})
-    result.update(samples=repeat, cycles=mid("cycles"), core_us=round(mid("cycles")/info["mhz"], 3))
+    result.update(samples=len(rows), cycles=mid("cycles"), core_us=round(mid("cycles")/info["mhz"], 3))
     for name in ("h2d", "launch", "d2h", "e2e"):
         result[name + "_us"] = round(mid(name + "_ns")/1000, 3)
     for key in ("cycles", "e2e_ns"):
         values = sorted(r[key] for r in rows)
         for p in (10, 90):
             result[f"{key}_p{p}"] = values[(len(rows)-1)*p//100]
-    for key in ("checked", "h2d_bytes", "d2h_bytes", *FIXED, "replay", "stall_pipe", "stall_mem",
+    for key in ("checked", "h2d_bytes", "d2h_bytes", *FIXED, "replay", "stall_no_warp", "stall_pipe", "stall_mem",
                 "stall_mixed", "flush_cycles", "axi_rd_txn", "axi_wr_txn", "axi_rd_peak", "mshr_peak",
                 "mshr_full", "mshr_block", "l1_set_block"):
         result[key] = mid(key)
     result["rd_mean"] = round(median(r["axi_rd_sum"]/r["axi_rd_active"] for r in rows), 4)
     result["read_cycles"] = round(median(r["axi_rd_sum"]/r["axi_rd_txn"] for r in rows), 3)
     return result
+
+
+def write_csv(path, rows):
+    with path.open("x", newline="") as dst:
+        writer = csv.DictWriter(dst, fieldnames=rows[0].keys(), lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def traffic(before, after, rows, launches):
+    actual = tuple(a - b for a, b in zip(after, before))
+    expected = tuple(sum(r[k] for r in rows)*launches for k in ("h2d_bytes", "d2h_bytes"))
+    require(actual == expected, f"XRT DMA 字节数 {actual} 与主机提交量 {expected} 不同")
+    return actual
 
 
 def run(args):
@@ -157,24 +178,19 @@ def run(args):
         invoke(name, host + ["--image", binary, "--bdim", str(case["threads"]), "--workload", case["workload"],
                              "--stats", "--warmup", str(args.warmup), "--repeat", str(args.repeat), "--csv", csv_path])
         try:
-            row = summarize(csv_path, info, case, args.repeat)
+            row = summarize(read_samples(csv_path, info, case, args.repeat), info, case)
         except ValueError as error:
             raise ValueError(f"{csv_path} {error}") from error
         rows.append(row)
         print(f"{name} PASS  核内 {row['core_us']:.3f} µs  端到端 {row['e2e_us']:.3f} µs", flush=True)
     after = examine("after")
-    traffic = tuple(a - b for a, b in zip(after, before))
-    expected = tuple(sum(r[k] for r in rows)*(args.repeat + args.warmup) for k in ("h2d_bytes", "d2h_bytes"))
-    require(traffic == expected, f"XRT DMA 字节数 {traffic} 与主机提交量 {expected} 不同")
-    with (out / "summary.csv").open("w", newline="") as dst:
-        writer = csv.DictWriter(dst, fieldnames=rows[0].keys())
-        writer.writeheader()
-        writer.writerows(rows)
+    dma = traffic(before, after, rows, args.repeat + args.warmup)
+    write_csv(out / "summary.csv", rows)
     record = dict(link=info, host_sha256=digest(HOST), warmup=args.warmup, repeat=args.repeat,
-                  dma_bytes=traffic, cases=[case for _, case in cases],
-                  samples={f.name: digest(f) for f in sorted(out.glob("*.csv"))})
+                  dma_bytes=dma, cases=[case for _, case in cases],
+                  samples={f.name: digest(f) for f in sorted(out.iterdir()) if f.suffix in (".csv", ".json")})
     (out / "run.json").write_text(json.dumps(record, indent=2) + "\n")
-    print(f"{out} 完成，含预热的 DMA 字节数 {traffic}")
+    print(f"{out} 完成，含预热的 DMA 字节数 {dma}")
 
 
 if __name__ == "__main__":

@@ -600,6 +600,21 @@ done
 卡上同时传输会污染这个对照。`run.json` 记录输入、主机程序和输出摘要，`summary.csv`
 给出各列中位数与周期、端到端时间的 P10、P90，逐次记录在 `<线程数>-<程序>.csv`。
 
+**多轮对照**　分别测试三个形状和两个 bank，每轮更换执行顺序以减少先后次序的影响。
+给每轮建一个独立目录，例如 `build/board-r7/r1/4x4-d1`。收齐后在有 `make board-check`
+产物的机器上运行[汇总脚本](../sw/tests/compare_board.py)。输出路径需为新文件。
+
+```bash
+python3 sw/tests/compare_board.py build build/board-r7/board.csv build/board-r7/r*/*-d[12]
+```
+
+脚本核对同一形状跨 bank 使用同一份 `.xo`，六组频率、主机程序、轮数、预热和采样次数
+相同。它会拒绝重复轮次，重查各轮的原始文件哈希、平台信息、计数与传输量，再合并所有
+正式样本取中位数。P10、P90 从升序数组取下标 `floor((n-1) × p)`，p 分别为 0.1 和 0.9。
+`speedup` 和 `e2e_speedup` 分别按核内和端到端时间比较，基准是同一 bank、同一程序的
+4×4。用 `speedup` 乘以基准与候选的 CU LUT 数之比得 `relative_work_per_lut`。
+这里的 LUT 取自完整链接中 CU 的层次报告，平台和内存子系统另计。
+
 **读数方法**　核内时间取 `SK_perf.cycles` 除以实际 `DATA_CLK` 的 MHz 数，单位是 µs。
 成功启动的周期包含 RUN 和结束写回。端到端时间用主机单调时钟量一次热启动，
 从第一个 `bo.sync(TO_DEVICE)` 前到最后一个 `bo.sync(FROM_DEVICE)` 后。

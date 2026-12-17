@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sw/tests"))
-from board_bench import check, programs
+from board_bench import check, programs, summarize, traffic
 
 
 def check_samples(build):
@@ -15,21 +15,32 @@ def check_samples(build):
         for image, case in programs(build, shape):
             # 轮换 DDR，检查基地址高位，所有时间都只用于检查器的单元测试。
             bank = 1 + count % 2
-            info = dict(uuid="test", shape=shape, bank=bank, base=(4+bank) << 36, size=16 << 30, mhz=150)
+            info = dict(uuid="test", shape=shape, bank=bank, base=(4+bank) << 36, size=16 << 30,
+                        mhz=150, xclbin_sha256="test")
             matrix = case["workload"] == "sgemm64"
             n = 4096 if matrix else 1024
             header = dict(sample=0, uuid="test", lanes=lanes, warps=warps, threads=case["threads"],
                           group=bank, bo_address=info["base"], ptr_a=0x1000, ptr_b=0x6000 if matrix else 0x8000,
                           ptr_c=0x12000 if case["program"] == "vecadd_pad" else 0x10000, checked=n,
                           h2d_bytes=n*12, d2h_bytes=n*4, h2d_ns=3, d2h_ns=1)
+            samples = []
             for delay in (0, 20, 80):
                 state = image.parents[2] / f"latency-{delay}" / case["program"] / "state.json"
                 perf = json.loads(state.read_text())["perf"]
                 perf.pop("class")
                 launch = perf["cycles"]*10
                 sample = dict(header, launch_ns=launch, e2e_ns=launch+4, **perf)
-                check(sample, info, case, 0)
+                samples.append(check(sample, info, case, 0))
                 count += 1
+            # 两轮各 51 个样本，合并后的中位数与“每轮中位数的平均值”不同。
+            pooled = [samples[0]]*26 + [samples[1]]*50 + [samples[2]]*26
+            summary = summarize(pooled, info, case)
+            lo, mid, hi = sorted(r["cycles"] for r in samples)
+            if (summary["cycles_p10"], summary["cycles"], summary["cycles_p90"]) != (lo, mid, hi):
+                raise ValueError("合并样本的周期分布不符")
+            if summary["core_us"] != round(mid/150, 3) or summary["e2e_us"] != (10*mid+4)/1000:
+                raise ValueError("核内或端到端时间换算不符")
+            traffic((100, 100), (100+n*12*112, 100+n*4*112), [summary], 112)
     # 每次只改一个字段，避免一处检测掩盖另一处。
     counters = ("sample", "lanes", "warps", "threads", "group", "ptr_b", "checked", "h2d_bytes",
                 "d2h_bytes", "launch_ns", "e2e_ns", "cycles", "issued", "replay", "active_lanes",
