@@ -37,7 +37,7 @@ WAVE     ?= $(BUILD)/$(basename $(notdir $(CASE))).fst
 
 .PHONY: help asm sim test lint rtl-lint rtl-sim regfile lsu protocol shapes build-check tb-trace wave synth impl $(IMPL_JOBS) m5 m5-prepare regress clean
 .PHONY: mshr $(MSHR_JOBS) mshr-prepare bench bench-prepare bench-shapes bench-shapes-prepare fetch lsu-xsim
-.PHONY: $(EXTRA_BENCH) $(addsuffix -prepare,$(EXTRA_BENCH))
+.PHONY: $(EXTRA_BENCH) $(addsuffix -prepare,$(EXTRA_BENCH)) board-check
 
 help:
 	@echo "make asm [SRC=...]   汇编 kernel 到 $(BUILD)/<kernel>.bin"
@@ -61,9 +61,10 @@ help:
 	@echo "make bench-4x8       4×8 以 16、32 线程平分相同工作量，报告在 $(BUILD)/bench-4x8/"
 	@echo "make bench-8x4       8×4 以 16、32 线程平分相同工作量，报告在 $(BUILD)/bench-8x4/"
 	@echo "make bench-shapes    三种形状的等线程和满载对照，报告在 $(BUILD)/bench-shapes/"
+	@echo "make board-check     运行 bench-shapes 并用 RTL 计数测试板测检查器，无需 XRT 和板卡"
 	@echo "make fetch           运行 bench，再逐拍检查 1–4 个 warp 的发射序列，记录在 $(BUILD)/fetch/"
 	@echo "make build-check     检查构建依赖、失败退出码和打包脚本，无需 Vivado"
-	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + lsu + protocol + shapes + fetch + bench-shapes + mshr + build-check"
+	@echo "make regress         lint + test + rtl-lint + rtl-sim + regfile + lsu + protocol + shapes + fetch + board-check + mshr + build-check"
 	@echo "make clean           清理构建产物"
 
 $(BUILD):
@@ -204,6 +205,9 @@ bench-shapes-prepare:
 bench-shapes: bench-shapes-prepare bench $(EXTRA_BENCH)
 	python3 cases/bench/compare.py $(BUILD)
 
+board-check: bench-shapes
+	python3 tb/test_board.py $(BUILD)
+
 # 深度进入目标路径，防止把不同宏配置编译成同一份二进制。各深度共用同一套 R1 测试。
 $(BUILD)/obj_mshr%/tb_core: $(TB_DEPS) | $(BUILD)
 	verilator --cc --exe --build -j 4 -Wall --assert --top-module $(TB_TOP) -Irtl -Itb $(MEM_DEFS_mshr$*) \
@@ -239,7 +243,7 @@ lsu-xsim: rtl/SK_pkg.sv rtl/core/SK_lsu_queue.sv rtl/core/SK_lsu.sv tb/tb_lsu_x.
 build-check:
 	bash tb/test_build.sh
 
-regress: lint test rtl-lint rtl-sim regfile lsu protocol shapes fetch bench-shapes mshr build-check
+regress: lint test rtl-lint rtl-sim regfile lsu protocol shapes fetch board-check mshr build-check
 
 clean:
 	rm -rf $(BUILD) obj_dir tools/target
