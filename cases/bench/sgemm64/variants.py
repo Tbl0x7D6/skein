@@ -73,15 +73,15 @@ def scheduled_dot(k, column_bytes):
             yield f"FMA r{1+i*4+j}, r{17+j}, r{reg}"
 
 
-def tiles(threads, unroll, columns=False, rowmajor=False, *, layout_lanes=None, layout=None):
+def tiles(threads, unroll, columns=False, rowmajor=False, *, layout_lanes=None, layout=None, rows=64):
     """r25 为当前块的 A 或 B 偏移，r26 为剩余块数，r28 为 C 首地址。"""
     yield "SREAD r27, S_TID"
     if threads == 32:
         # 低四位仍指定行或列。高位把每个线程原有的 16 块平分给两组。
-        yield "; tid = S_TID % 16，S_TID >= 16 的线程从 t = 8 开始"
+        yield f"; tid = S_TID % 16，S_TID >= 16 的线程从 t = {rows//8} 开始"
         yield "ANDI r25, r27, 16"
         yield "ANDI r27, r27, 15"
-        yield "SHLI r25, r25, 3"   # 8 块 × 4 字 × 4 B
+        yield f"SHLI r25, r25, {3 if rows == 64 else 2}"
     column_bytes = 64
     if columns:
         if layout_lanes is None:
@@ -109,12 +109,12 @@ def tiles(threads, unroll, columns=False, rowmajor=False, *, layout_lanes=None, 
     if threads == 16:
         yield "LI r25, 0"
     elif columns:
-        # C 的起点前进 32 行，行主序 A 同样处理。转置 A 只前进 32 个字。
+        # 后 16 个线程负责本 block 的后半行。行主序 A 和 C 都以行宽为步长。
         yield "SHLI r24, r25, 6"
         yield "ADD r28, r28, r24"
         if rowmajor:
             yield "MOV r25, r24"
-    yield f"LI r26, {256 // threads}"
+    yield f"LI r26, {rows*4 // threads}"
     yield "tile_loop:"
     for reg in range(1, 17):
         yield f"LI r{reg}, 0"
@@ -152,13 +152,21 @@ def tiles(threads, unroll, columns=False, rowmajor=False, *, layout_lanes=None, 
     yield "EXIT"
 
 
-def copy_lines(threads, lanes, separate):
+def copy_lines(threads, lanes, separate, *, grid=False, rows=64):
     """每轮每 warp 搬 16 个 A 字和 16 个 B 字。两种分工只改变地址立即数。"""
     pieces = 16//lanes
     stride = 4*(lanes if separate else threads)
     yield "SREAD r1, S_PTR_A"
     yield "SREAD r2, S_PTR_B"
     yield "SREAD r3, S_PTR_C"
+    if grid:
+        # BO 只存本 CU 的连续子区间。半矩阵模式的两个 block 读同一个完整 B。
+        yield "SREAD r12, S_BID"
+        yield f"SHLI r12, r12, {14 if rows == 64 else 13}"
+        yield "ADD r1, r1, r12"
+        if rows == 64:
+            yield "ADD r2, r2, r12"
+        yield "ADD r3, r3, r12"
     yield "SREAD r4, S_WID"
     yield f"SHLI r4, r4, {6 if separate else (4*lanes).bit_length()-1}"
     yield "SREAD r6, S_LANEID"
@@ -169,7 +177,7 @@ def copy_lines(threads, lanes, separate):
     yield "ADD r7, r2, r4"
     yield "LI r8, 16384"
     yield "ADD r8, r8, r4"
-    yield f"LI r9, {4096//threads//pieces}"
+    yield f"LI r9, {rows*64//threads//pieces}"
     yield "copy:"
     for i in range(pieces):
         # 共用行按 block 跨步，独占行只跨一个 warp。片上布局仍为行主序。
@@ -181,11 +189,21 @@ def copy_lines(threads, lanes, separate):
         yield f"ADD r{reg}, r{reg}, r5"
     yield "ADDI r9, r9, -1"
     yield "BRNZ r9, copy"
+    if rows == 32:
+        yield f"LI r9, {32*64//threads//pieces}"
+        yield "copy_b:"
+        for i in range(pieces):
+            yield f"LDG r11, [r7+{i*stride}]"
+            yield f"STS [r8+{i*stride}], r11"
+        yield "ADD r7, r7, r5"
+        yield "ADD r8, r8, r5"
+        yield "ADDI r9, r9, -1"
+        yield "BRNZ r9, copy_b"
     yield "BAR"
 
 
-def render(threads, name, prefix, body):
-    source = f"; {name}    int32 64×64，要求 block_dim = {threads}，grid = 1\n" + prefix + "\n"
+def render(threads, name, prefix, body, *, grid="1"):
+    source = f"; {name}    int32 64×64，要求 block_dim = {threads}，grid = {grid}\n" + prefix + "\n"
     for line in body:
         if line.endswith(":") or line.startswith(";"):
             source += line + "\n"
@@ -193,6 +211,15 @@ def render(threads, name, prefix, body):
             op, _, args = line.partition(" ")
             source += f"        {op:<8}{args}".rstrip() + "\n"
     return source
+
+
+def grid_program(split_rows=False):
+    """R8 复用 8×4 的 layout_sched。每个 block 算一整张矩阵或半张矩阵。"""
+    rows = 32 if split_rows else 64
+    copy = copy_lines(32, 8, True, grid=True, rows=rows)
+    body = tiles(32, 4, columns=True, rowmajor=True, layout_lanes=8, layout="layout_sched", rows=rows)
+    return render(32, "rows" if split_rows else "batch", "", (*copy, *body),
+                  grid="本地半矩阵数 (1 或 2)" if split_rows else "本地矩阵数")
 
 
 LAYOUTS = ("layout_base", "layout_in", "layout_out", "layout_both")

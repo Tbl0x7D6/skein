@@ -1,0 +1,78 @@
+// 独立于 XRT 验证上板主机的分块。包含所有能放进两个 1 MiB BO 的向量长度。
+#include "../sw/runtime/skein_grid.h"
+
+#include <cassert>
+#include <cstdio>
+
+using namespace skein::grid;
+
+template <typename F> void reject(F fn) {
+    try { fn(); } catch (const std::invalid_argument&) { return; }
+    throw std::logic_error("没有拒绝非法分块或 BO");
+}
+
+int main() {
+    for (uint32_t n = 1; n <= 2*MAX_WORDS; ++n) {
+        auto p = partition(Work::vec, n, 2, Mode::parallel);
+        const auto& a = p[0];
+        const auto& b = p[1];
+        assert(a.first == 0 && a.offset == 0 && a.words > 0 && a.words + b.words == n);
+        assert(a.blocks + b.blocks == (n+4095)/4096);
+        assert(!b.words || (a.blocks == b.first && b.offset == a.words && b.offset == 4096*b.first));
+        for (const auto& s : p) {
+            assert(s.blocks == (s.words+4095)/4096 && s.words <= 81920);
+            assert(s.upload() == 3*s.download() && s.download() == 64*((s.words+15)/16));
+        }
+        // 在所有合法的整块切点中，最慢 CU 的工作量应最小。
+        for (uint32_t cut = 4096; cut < n; cut += 4096)
+            assert(std::max(a.words,b.words) <= std::max(cut,n-cut));
+        if (n <= MAX_WORDS) {
+            auto solo = partition(Work::vec, n, 1, Mode::one);
+            auto second = partition(Work::vec, n, 2, Mode::two);
+            assert(!second[0].blocks && second[1].words == n);
+            assert(solo[0].upload() == a.upload()+b.upload());
+        }
+    }
+
+    for (auto mode : {Mode::one, Mode::two, Mode::parallel, Mode::serial}) {
+        const bool split = mode == Mode::parallel || mode == Mode::serial;
+        auto half = partition(Work::rows, 1, 2, mode);
+        assert(half[0].words+half[1].words == 4096);
+        assert(half[0].b_words+half[1].b_words == (split ? 8192 : 4096));
+        assert(half[0].b_offset == 0 && half[1].b_offset == 0);
+        auto full = partition(Work::batch, 1, 2, mode);
+        assert(reference(Work::batch, full).c == reference(Work::rows, half).c);
+        for (uint32_t n = 1; n <= (split ? 40u : 20u); ++n) {
+            auto p = partition(Work::batch, n, 2, mode);
+            assert(p[0].words + p[1].words == n*4096);
+            for (const auto& s : p) {
+                assert(s.offset == s.first*4096 && s.words == s.blocks*4096);
+                assert(s.b_offset == s.offset && s.b_words == s.words && s.blocks <= 20);
+            }
+        }
+        for (auto work : {Work::bid, Work::vec, Work::batch, Work::rows}) {
+            reject([&] { partition(work, 0, 2, mode); });
+            reject([&] { partition(work, UINT32_MAX, 2, mode); });
+        }
+        reject([&] { partition(Work::vec, split ? 163841 : 81921, 2, mode); });
+        reject([&] { partition(Work::batch, split ? 41 : 21, 2, mode); });
+        reject([&] { partition(Work::bid, 256, 2, mode); });
+        reject([&] { partition(Work::rows, 2, 2, mode); });
+        if (mode != Mode::one) reject([&] { partition(Work::vec, 1, 1, mode); });
+    }
+    auto stamps = reference(Work::bid, partition(Work::bid, 255, 2, Mode::parallel));
+    assert(stamps.c[128*32] == (2u<<29 | 127u<<21 | 128u<<5));
+    assert(stamps.c.back() == (2u<<29 | 127u<<21 | 126u<<13 | 254u<<5 | 31u));
+
+    constexpr uint64_t base = 0x6000000000, end = 0x6400000000;
+    check_bo(2, 2, base, {0x5000000000});
+    check_bo(2, 2, base+skein::BO_BYTES, {base});
+    check_bo(2, 2, end-skein::BO_BYTES, {});
+    reject([&] { check_bo(2, 1, base, {}); });
+    reject([&] { check_bo(1, 1, base, {}); });
+    reject([&] { check_bo(2, 2, base+4, {}); });
+    reject([&] { check_bo(2, 2, base+skein::BO_BYTES-64, {base}); });
+    reject([&] { check_bo(2, 2, end-skein::BO_BYTES+64, {}); });
+    reject([&] { check_bo(2, 2, UINT64_MAX-63, {}); });
+    std::puts("grid host PASS  163840 个向量长度、空闲 CU、行切分、块号和 BO 边界");
+}

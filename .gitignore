@@ -14,3 +14,7 @@ __pycache__/
 
 # Rust
 tools/target/
+
+# XRT 主机
+/sw/runtime/skein_run
+/sw/runtime/skein_grid

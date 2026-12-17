@@ -3,6 +3,8 @@
 # 依赖：/usr/include/xrt + uuid-dev（uuid/uuid.h）
 set -euo pipefail
 cd "$(dirname "$0")"
-g++ -O2 -std=c++17 -Wno-deprecated-declarations skein_run.cpp \
-    -o skein_run -lxrt_coreutil -luuid -pthread
-echo "编译完成：$(pwd)/skein_run"
+for host in skein_run skein_grid; do
+    g++ -O2 -std=c++17 -Wall -Wextra -Wno-deprecated-declarations "$host.cpp" \
+        -o "$host" -lxrt_coreutil -luuid -pthread
+    echo "编译完成：$(pwd)/$host"
+done

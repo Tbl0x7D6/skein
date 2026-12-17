@@ -1,0 +1,97 @@
+"""给真实多块 RTL 计数配上人造主机时间，测试板测检查器。不会输出板测报告。"""
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sw/tests"))
+from grid_bench import check_sample, validate_link
+from grid_spec import cases, partition
+
+
+def reject(fn):
+    try:
+        fn()
+    except ValueError:
+        return
+    raise ValueError("没有拒绝错误的双 CU 样本")
+
+
+def test(build):
+    root = build / "grid"
+    model = json.loads((root / "report.json").read_text())
+    unit = dict(bank=2, base=0x6000000000, size=16 << 30)
+    timing = dict(wns=0.05, whs=0.01, wpws=0)
+    info = dict(uuid="unit-test", shape="8x4", mhz=200, requested_mhz=200,
+                vpp_timing=timing, **timing, cus=[unit, unit])
+    validate_link(info)
+    reject(lambda: validate_link(dict(info, mhz=150)))
+    reject(lambda: validate_link(dict(info, whs=-0.01)))
+    reject(lambda: validate_link(dict(info, cus=[dict(unit, bank=1), unit])))
+    for count in (1, 2):
+        for guard in (True, False):
+            for job in cases(count, guard):
+                for p in partition(*job, count):
+                    tail = p["words"]%4096
+                    if job[0] == "vec" and tail and str(tail) not in model["vec"]["fixed"]:
+                        raise ValueError(f"向量尾块 {job} 缺少 RTL 对拍")
+
+    def sample(job, second_base):
+        rows = []
+        for i, plan in enumerate(partition(*job, 2), 1):
+            name = f"{job[0]}-{job[1]}-{i}-{plan['first']}-{plan['grid']}"
+            if plan["grid"]:
+                perf = json.loads((root / "latency-20" / name / "state.json").read_text())["perf"]
+                perf = {k: v for k, v in perf.items() if isinstance(v, int)}
+            else:
+                perf = dict.fromkeys(rows[0], 0)
+            size = (plan["words"]+15)//16*64
+            perf.update(plan, program=job[0], mode=job[2], uuid=info["uuid"], size=job[1], sample=0, guard=0,
+                        cu=i, group=2, bo_address=unit["base"] if i == 1 else second_base,
+                        h2d_bytes=3*size, d2h_bytes=size, h2d_ns=17, config_ns=19, run_ns=1000000,
+                        status_ns=21, d2h_ns=23, e2e_ns=1000080, start_ns=i*50 if size else 0,
+                        done_ns=i*300000 if size else 0)
+            rows.append(perf)
+        return rows
+
+    job = ("vec", 8205, "parallel")
+    raw = sample(job, unit["base"] + (1 << 20))
+
+    def check(rows, task=job, warmup=0):
+        return check_sample(rows, info, task, model, False, 0, warmup)
+
+    check(raw)
+    reject(lambda: check(raw, warmup=1))
+    reject(lambda: check(raw[:1]))
+    reject(lambda: check(raw[::-1]))
+    for key, bad in (("cu", 1), ("sample", 1), ("uuid", "unknown"), ("program", "batch"),
+                     ("group", 1), ("bo_address", 0x60000fffc0), ("bo_address", 0x6000100004),
+                     ("bo_address", 0x63fff00040), ("grid", 0), ("first", 2), ("offset", 4097),
+                     ("words", 4096), ("d2h_bytes", 4096*4), ("h2d_bytes", 0), ("retired", 1),
+                     ("active_lanes", 1), ("axi_wr_txn", 1), ("cycles", 1), ("start_ns", 300001),
+                     ("done_ns", 100), ("run_ns", 2000000), ("e2e_ns", 1)):
+        changed = [raw[0], dict(raw[1], **{key: bad})]
+        reject(lambda: check(changed))
+
+    serial = ("vec", 8205, "serial")
+    rows = sample(serial, unit["base"] + (1 << 20))
+    reject(lambda: check(rows, serial))
+    rows[1]["start_ns"] = 300001
+    check(rows, serial)
+    single = ("vec", 1, "parallel")
+    rows = sample(single, unit["base"] + (1 << 20))
+    check(rows, single)
+    rows[1]["cycles"] = 1
+    reject(lambda: check(rows, single))
+    split = deepcopy(raw)
+    split[1].update(group=1, bo_address=0x5000000000)
+    reject(lambda: check(split))
+    info["cus"][1] = dict(bank=1, base=0x5000000000, size=16 << 30)
+    validate_link(info)
+    check(split)
+    print("grid 样本检查通过，覆盖并发、串行、空闲、同通道、双通道和异常输入")
+
+
+if __name__ == "__main__":
+    test(Path(sys.argv[1]))

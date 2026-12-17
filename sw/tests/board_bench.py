@@ -72,15 +72,20 @@ def platform(path, info):
     (card,) = device["platforms"]
     (region,) = device["dynamic_regions"]
     board = device["mem_topology"]["board"]
-    (mem,) = [m for m in board["memory"]["memories"] if m["tag"] == f"bank{info['bank']}"]
     (clock,) = [c for c in card["clocks"]["clocks"] if c["id"] == "DATA_CLK"]
     require(card["static_region"]["vbnv"] == "xilinx_u250_gen3x16_xdma_shell_4_1"
             and card["status"]["mig_calibrated"] == "true" and device["device_status"] == "HEALTHY"
             and int(clock["freq_mhz"]) == info["mhz"], f"{path} 平台、DDR 校准或实测 DATA_CLK 不符")
-    require(region["xclbin_uuid"].lower() == mem["xclbin_uuid"].lower() == info["uuid"]
-            and [cu["name"] for cu in region["compute_units"]] == ["SK_afu:SK_afu_1"]
-            and mem["enabled"] == "true" and int(mem["base_address"], 0) == info["base"]
-            and int(mem["range_bytes"], 0) == info["size"], f"{path} 已加载的镜像或 bank 不符")
+    units = info.get("cus", [info])   # R7 的单 CU 清单在顶层记录 bank
+    active = sorted(region["compute_units"], key=lambda cu: cu["name"])
+    require(region["xclbin_uuid"].lower() == info["uuid"] and len(active) == len(units),
+            f"{path} 已加载的镜像或 CU 数量不符")
+    for i, (cu, unit) in enumerate(zip(active, units), 1):
+        (mem,) = [m for m in board["memory"]["memories"] if m["tag"] == f"bank{unit['bank']}"]
+        require(cu["name"] == f"SK_afu:SK_afu_{i}" and mem["xclbin_uuid"].lower() == info["uuid"]
+                and ("control" not in unit or int(cu["base_address"], 0) == unit["control"])
+                and mem["enabled"] == "true" and int(mem["base_address"], 0) == unit["base"]
+                and int(mem["range_bytes"], 0) == unit["size"], f"{path} CU{i} 或 bank 不符")
     channels = board["direct_memory_accesses"]["metrics"]
     return tuple(sum(int(c[key], 0) for c in channels) for key in ("host_to_card_bytes", "card_to_host_bytes"))
 
@@ -101,7 +106,18 @@ def check(row, info, case, sample):
     times = (r["h2d_ns"], r["launch_ns"], r["d2h_ns"])
     require(min(times) > 0 and sum(times) == r["e2e_ns"] and r["cycles"] > 0
             and r["cycles"]*1000 <= r["launch_ns"]*info["mhz"], "计时或时钟不符")
-    for key, expected in case["expected"].items():
+    check_counters(r, case["expected"])
+    reads, writes = r["axi_rd_txn"], r["axi_wr_txn"]
+    if matrix:
+        require((reads, writes) == (768, 256), "矩阵乘的 AXI 行数不符")
+    else:
+        limit = 1024//r["lanes"] if case["program"] == "vecadd_stream" and case["threads"] == 32 else 64
+        require(64 <= writes <= limit and reads == 64 + 2*writes, "向量加的 AXI 行数不符")
+    return r
+
+
+def check_counters(r, fixed):
+    for key, expected in fixed.items():
         require(r[key] == expected, f"{key} 期望 {expected}，读到 {r[key]}")
     accounted = sum(r[k] for k in ("issued", "stall_no_warp", "stall_pipe", "stall_mem",
                                     "stall_mixed", "flush_cycles", "drain_cycles"))
@@ -109,18 +125,12 @@ def check(row, info, case, sample):
             and r["flush_cycles"] > 0 and r["drain_cycles"] == 0
             and r["replay"] == r["replay_dep"] + r["replay_slot"] + r["replay_fence"], "周期或发射计数不守恒")
     reads, writes = r["axi_rd_txn"], r["axi_wr_txn"]
-    if matrix:
-        require((reads, writes) == (768, 256), "矩阵乘的 AXI 行数不符")
-    else:
-        limit = 1024//r["lanes"] if case["program"] == "vecadd_stream" and case["threads"] == 32 else 64
-        require(64 <= writes <= limit and reads == 64 + 2*writes, "向量加的 AXI 行数不符")
     require(reads == r["l1_rd_miss"] + r["l1_wr_miss"] and writes == r["l1_wb"]
             and r["axi_rd_beats"] == 8*reads and r["axi_wr_beats"] == 8*writes
             and 1 <= r["axi_rd_peak"] <= r["mshr_peak"] <= 4
             and 0 < r["axi_rd_active"] <= r["axi_rd_sum"] <= r["axi_rd_active"]*r["axi_rd_peak"]
             and r["mshr_sum"] >= r["axi_rd_sum"] + reads and r["mshr_block"] <= r["mshr_full"],
             "L1 或 AXI 在途计数不符")
-    return r
 
 
 def read_samples(path, info, case, repeat):
@@ -167,6 +177,21 @@ def traffic(before, after, rows, launches):
     return actual
 
 
+def invoke(out, name, cmd):
+    path = out / (name + ".log")
+    with path.open("w") as log:
+        result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise SystemExit(f"{name} 失败，见 {path}\n{path.read_text()}")
+
+
+def examine(out, name, info):
+    path = out / (name + ".json")
+    invoke(out, name, ["xrt-smi", "examine", "-r", "platform", "memory", "dynamic-regions",
+                       "--format", "JSON", "--output", path])
+    return platform(path, info)
+
+
 def run(args):
     info = json.loads((args.link / "audit/manifest.json").read_text())
     image = args.link / "skein.xclbin"
@@ -178,36 +203,23 @@ def run(args):
     out.mkdir(parents=True)
     host = [HOST, "--xclbin", image]
 
-    def invoke(name, cmd):
-        path = out / (name + ".log")
-        with path.open("w") as log:
-            result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT)
-        if result.returncode:
-            raise SystemExit(f"{name} 失败，见 {path}\n{path.read_text()}")
-
-    def examine(name):
-        path = out / (name + ".json")
-        invoke(name, ["xrt-smi", "examine", "-r", "platform", "memory", "dynamic-regions",
-                      "--format", "JSON", "--output", path])
-        return platform(path, info)
-
-    invoke("smoke", host + ["--smoke"])
-    before = examine("before")
+    invoke(out, "smoke", host + ["--smoke"])
+    before = examine(out, "before", info)
     rows = []
     for binary, case in cases:
         name = f"{case['threads']}-{case['program']}"
         csv_path = out / f"{name}.csv"
         extra = ["--random-first"] if args.warmup and case["workload"] == "sgemm64" else []
-        invoke(name, host + ["--image", binary, "--bdim", str(case["threads"]), "--workload", case["workload"],
-                             "--stats", "--warmup", str(args.warmup), "--repeat", str(args.repeat),
-                             "--csv", csv_path] + extra)
+        invoke(out, name, host + ["--image", binary, "--bdim", str(case["threads"]), "--workload", case["workload"],
+                                  "--stats", "--warmup", str(args.warmup), "--repeat", str(args.repeat),
+                                  "--csv", csv_path] + extra)
         try:
             row = summarize(read_samples(csv_path, info, case, args.repeat), info, case)
         except ValueError as error:
             raise ValueError(f"{csv_path} {error}") from error
         rows.append(row)
         print(f"{name} PASS  核内 {row['core_us']:.3f} µs  端到端 {row['e2e_us']:.3f} µs", flush=True)
-    after = examine("after")
+    after = examine(out, "after", info)
     dma = traffic(before, after, rows, args.repeat + args.warmup)
     write_csv(out / "summary.csv", rows)
     record = dict(link=info, host_sha256=digest(HOST), warmup=args.warmup, repeat=args.repeat,
