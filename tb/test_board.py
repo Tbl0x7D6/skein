@@ -89,7 +89,11 @@ def check_samples(build, suite, program_count):
                 "d2h_bytes", "launch_ns", "e2e_ns", "cycles", "issued", "replay", "active_lanes",
                 "fma_lanes", "axi_rd_txn", "axi_wr_txn", "axi_rd_beats", "l1_wb", "drain_cycles")
     errors = {k: sample[k]+1 for k in counters}
-    errors.update(uuid="wrong", bo_address=info["base"] - 64, mshr_peak=5)
+    errors.update(uuid="wrong", bo_address=info["base"] - 64, mshr_peak=5,
+                  axi_busy=sample["cycles"]+1, lsu_busy=sample["cycles"]+1, l1_set_block=sample["cycles"]+1,
+                  axi_stall=sample["axi_busy"]+1, axi_resp_wait=sample["axi_busy"]+1,
+                  axi_rd_active=sample["axi_busy"]+1, mshr_sum=sample["cycles"]*sample["mshr_peak"]+1,
+                  mshr_full=sample["cycles"]+1, mshr_block=sample["mshr_full"]+1)
     for field, value in errors.items():
         try:
             check({**sample, field: value}, info, case, 0)

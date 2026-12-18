@@ -50,7 +50,8 @@ def per_cu(key, samples, i):
     # 每列单独取中位数。检查计数守恒要在原始样本上做，先取中位数再加会有偏差。
     for field in ("cycles", "issued", "retired", "replay", "replay_dep", "replay_slot", "replay_fence",
                   "stall_no_warp", "stall_pipe", "stall_mem", "stall_mixed", "flush_cycles", "active_lanes",
-                  "fma_lanes", "axi_rd_txn", "axi_wr_txn", "axi_stall", "axi_resp_wait", "axi_rd_peak",
+                  "fma_lanes", "axi_rd_txn", "axi_wr_txn", "axi_busy", "axi_stall", "axi_resp_wait",
+                  "axi_rd_active", "axi_rd_peak",
                   "mshr_peak", "mshr_full", "mshr_block", "l1_set_block"):
         r[field] = median(s[field] for s in rows)
     for name, num, den in (("ipc", "retired", "cycles"), ("rd_cycles", "axi_rd_sum", "axi_rd_txn"),

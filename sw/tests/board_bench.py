@@ -138,12 +138,18 @@ def check_counters(r, fixed):
     require(r["cycles"] == accounted and r["issued"] == r["retired"] + r["replay"]
             and r["flush_cycles"] > 0 and r["drain_cycles"] == 0
             and r["replay"] == r["replay_dep"] + r["replay_slot"] + r["replay_fence"], "周期或发射计数不守恒")
+    # 和 skein-case 一致。等待旧 R 与下一笔 AR 被反压可以重叠，不能相加。
+    require(0 <= r["lsu_busy"] <= r["cycles"] and 0 <= r["l1_set_block"] <= r["cycles"]
+            and 0 <= r["axi_stall"] <= r["axi_busy"] <= r["cycles"]
+            and 0 <= r["axi_resp_wait"] <= r["axi_busy"], "LSU 或 AXI 忙周期不符")
     reads, writes = r["axi_rd_txn"], r["axi_wr_txn"]
     require(reads == r["l1_rd_miss"] + r["l1_wr_miss"] and writes == r["l1_wb"]
             and r["axi_rd_beats"] == 8*reads and r["axi_wr_beats"] == 8*writes
-            and 1 <= r["axi_rd_peak"] <= r["mshr_peak"] <= 4
-            and 0 < r["axi_rd_active"] <= r["axi_rd_sum"] <= r["axi_rd_active"]*r["axi_rd_peak"]
-            and r["mshr_sum"] >= r["axi_rd_sum"] + reads and r["mshr_block"] <= r["mshr_full"],
+            and 1 <= r["axi_rd_peak"] <= min(reads, r["mshr_peak"]) and r["mshr_peak"] <= 4
+            and 0 < r["axi_rd_active"] <= r["axi_busy"]
+            and max(r["axi_rd_active"], reads) <= r["axi_rd_sum"] <= r["axi_rd_active"]*r["axi_rd_peak"]
+            and max(r["axi_rd_sum"] + reads, r["mshr_peak"]) <= r["mshr_sum"] <= r["cycles"]*r["mshr_peak"]
+            and 0 <= r["mshr_block"] <= r["mshr_full"] <= min(r["cycles"], r["mshr_sum"]),
             "L1 或 AXI 在途计数不符")
 
 
