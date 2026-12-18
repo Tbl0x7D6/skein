@@ -1,4 +1,4 @@
-"""用 R8 每颗 CU 单独跑 vec2048 时的计数标定 RTL，检验其它负载并分开测读写延迟代价。"""
+"""用 R8 每颗 CU 独跑 vec2048 的计数标定 RTL，检验其它负载，分开测读写多等一拍和取消额外等待的代价。"""
 
 import argparse
 import csv
@@ -89,7 +89,9 @@ def replay(build, source, out):
             cycles = perf["cycles"]
             result = dict(design=design, mhz=mhz, cu=cu, bank=ref["bank"], program=p, size=n,
                           calibration=int(p == "vec2048"), rd_wait=rd, wr_wait=wr, rtl_block=cycles,
-                          extra_rd=rtl(rd+1, wr)[p]["cycles"]-cycles, extra_wr=rtl(rd, wr+1)[p]["cycles"]-cycles)
+                          extra_rd=rtl(rd+1, wr)[p]["cycles"]-cycles, extra_wr=rtl(rd, wr+1)[p]["cycles"]-cycles,
+                          zero_rd_block=rtl(0, wr)[p]["cycles"], zero_wr_block=rtl(rd, 0)[p]["cycles"],
+                          zero_both_block=rtl(0, 0)[p]["cycles"])
             for mode in ("solo", "serial", "parallel"):
                 if mode != "solo" and not dual:
                     result[mode+"_block"] = result[mode+"_error_pct"] = ""
