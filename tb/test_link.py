@@ -8,6 +8,26 @@ from tempfile import TemporaryDirectory
 U250 = Path(__file__).resolve().parents[1] / "syn/u250"
 sys.path.insert(0, str(U250))
 from check_link import check_interconnect, connectivity, design_label, require
+from report_grid import congestion
+
+
+def check_windows(path):
+    header = "2. Router Initial Congestion\n| Level | Cell Names |\n"
+    end = "3. SLR Net Crossing Reporting\n"
+    rows = ("| 5 | /SK_afu_1/inst/u_regfile(40%),/SK_afu_1/inst/u_l1(35%) |\n"
+            "| 3 | /SK_afu_2/inst/u_regfile(15%),/memory_subsystem/inst(6%) |\n")
+    path.write_text(header + end + "| 9 | /SK_afu_2/ |\n" + header + rows + end)
+    require(congestion(path) == dict(router_windows=2, router_peak_level=5, cu_windows=2, cu1_windows=1,
+                                    cu2_windows=1, regfile_windows=2, l1_windows=1, memory_windows=1),
+            "布线和放置的表混淆，或按单元重复计算了窗口")
+    path.write_text(header + "* No effective congestion windows are found above level 3\n" + end)
+    require(congestion(path)["router_windows"] == 0, "未正确处理空表")
+    path.write_text(header + end)
+    try:
+        congestion(path)
+    except ValueError:
+        return
+    raise ValueError("误将损坏的报告当成没有拥塞")
 
 
 def shared_ddr1(path, units, bridge):
@@ -105,6 +125,7 @@ def metadata(out, label, banks, slrs, config):
 
 if __name__ == "__main__":
     with TemporaryDirectory() as tmp:
+        check_windows(Path(tmp)/"congestion.rpt")
         for args in (("d1", "1", "2", "slr2"), ("d2", "2", "2", "slr2_ddr2"),
                      ("d1s1", "1", "1", "slr1_ddr1"), ("d11", "11", "22", "dual_11"),
                      ("d22", "22", "22", "dual_22"), ("d21", "21", "22", "dual_21"),

@@ -921,6 +921,14 @@ S01 和 S02。两者的 S00 都留给主机。每项 `*_loads` 统计跨区的�
 `crossing_pairs` 按信号网和目的 SLR 去重，`sll12` 则来自布局布线报告的物理连线用量。
 同一条网可能扇出到多个接收引脚。不能把三列相加。
 
+**看总量后再看局部。** `router_windows` 统计 `audit/congestion.rpt` 中
+`Router Initial Congestion` 表里 3 级及以上的行数。`router_peak_level` 是这些行的
+最高等级，表为空时留空。`cu_windows`、`cu1_windows`、`cu2_windows`、
+`regfile_windows`、`l1_windows` 和 `memory_windows` 按 `Cell Names` 筛选，数有多少行
+列出了对应单元。不同方向、不同类型的窗口可能重叠，一行也可能同时列出寄存器堆和
+L1。不要把各列相加或换算成芯片面积。它们用来定位布线开始时的压力，最终能否
+通过还要看 `route.rpt`、`timing.rpt` 和 `bus_skew.rpt`。
+
 **板卡机。** 使用同版本的 `sw/runtime` 和 `sw/tests`。复制 `build/grid` 下的四个
 `.bin` 和 `report.json`，以及 `build/u250-r8/links/<镜像名>/` 下的 `skein.xclbin` 与
 `audit/manifest.json`，保留目录层次。按 §2.2、§2.6 确认 XDMA shell 和 DDR 状态正常，

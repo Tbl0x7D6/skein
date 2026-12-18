@@ -35,6 +35,23 @@ def memory_luts(path, banks, bridge, total):
     return parts
 
 
+def congestion(path):
+    """只读布线开始时的表。窗口可重叠，同一行里也可以同时列出寄存器堆和 L1。"""
+    _, found, body = path.read_text().rpartition("2. Router Initial Congestion")
+    table, end, _ = body.partition("3. SLR Net Crossing Reporting")
+    rows = [[v.strip() for v in line.split("|")] for line in table.splitlines() if line.startswith("|")]
+    require(found and end and rows and (len(rows) > 1 or "No effective congestion windows" in table),
+            f"{path} 缺少初始拥塞表或空表说明")
+    header = rows.pop(0)
+    level, cells = (header.index(k) for k in ("Level", "Cell Names"))
+    require(all(len(r) == len(header) and int(r[level]) >= 3 for r in rows), f"{path} 拥塞窗口格式或等级不符")
+    result = dict(router_windows=len(rows), router_peak_level=max((int(r[level]) for r in rows), default=""))
+    for field, match in (("cu", "/SK_afu_"), ("cu1", "/SK_afu_1/"), ("cu2", "/SK_afu_2/"),
+                         ("regfile", "/u_regfile"), ("l1", "/u_l1"), ("memory", "/memory_subsystem")):
+        result[field+"_windows"] = sum(match in r[cells] for r in rows)
+    return result
+
+
 def read(link):
     audit = link / "audit"
     manifest = audit / "manifest.json"
@@ -76,6 +93,7 @@ def read(link):
     for name, area in {**info["area"], "full": info["full_area"]}.items():
         report.update({f"{name}_{k}": v for k, v in area.items()})
     report.update(memory_luts(audit/"hierarchy.rpt", banks, label == "d11", report["memory_lut"]))
+    report.update(congestion(audit/"congestion.rpt"))
     slr = (audit/"slr.rpt").read_text()
     lut = re.search(r"\| CLB LUTs\s*\|" + r"\s*(\d+)\s*\|"*4, slr).groups()
     require(sum(map(int, lut)) == report["full_lut"], "四个 SLR 的 LUT 和与完整设计不一致")
